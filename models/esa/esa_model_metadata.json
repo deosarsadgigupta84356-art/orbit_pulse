@@ -4,13 +4,22 @@
     "dataset_source": "https://zenodo.org/records/4463683",
     "dataset_license": "Creative Commons Attribution 4.0 International",
     "prediction_cutoff_days": 2.0,
-    "target": "Final event-level base-10 logarithmic risk",
+    "target": "Final event risk from a CDM strictly later than the selected eligible prediction snapshot",
+    "training_event_filter": "Exclude events without a later final-outcome CDM",
+    "eligible_events_before_later_outcome_filter": 11942,
+    "excluded_events_without_later_outcome": 3050,
+    "retained_training_events": 8892,
+    "risk_floor_class_counts": {
+        "risk_floor": 7102,
+        "above_floor": 1790
+    },
     "risk_floor": -30.0,
-    "validation_method": "Stratified event-level holdout",
+    "validation_method": "Non-chronological stratified event-disjoint holdout",
+    "chronological_generalization_established": false,
     "random_state": 42,
     "feature_count": 101,
-    "training_events": 9553,
-    "validation_events": 2389,
+    "training_events": 7113,
+    "validation_events": 1779,
     "private_evaluation_labels_used": false,
     "operational_status": "Historical ESA Data Model - Offline Inference"
 }

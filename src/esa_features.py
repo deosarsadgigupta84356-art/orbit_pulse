@@ -167,7 +167,7 @@ def build_esa_training_dataset(
     """
     Build event-level training features and final-risk labels.
 
-    Events without eligible pre-cutoff observations are excluded.
+    Events without eligible pre-cutoff observations or a strictly later final-outcome CDM are excluded from training.
 
     Returns:
         X: event-level features
@@ -191,14 +191,37 @@ def build_esa_training_dataset(
         )
         .groupby("event_id", sort=False)
         .head(1)
+        .set_index("event_id")
     )
 
-    final_labels = final_rows.set_index("event_id")["risk"]
+    # A supervised forecast requires the outcome CDM to occur
+    # strictly after the selected prediction snapshot.
+    #
+    # Smaller time_to_tca means a later observation. Events whose
+    # final-label row is the selected snapshot have no future outcome
+    # and must not enter supervised training or validation.
+    final_time = final_rows["time_to_tca"].reindex(X.index)
+    snapshot_time = X["time_to_tca"]
+
+    has_later_outcome = final_time < snapshot_time
+
+    eligible_event_ids = X.index[has_later_outcome]
+    X = X.loc[eligible_event_ids].copy()
+    final_rows = final_rows.loc[eligible_event_ids]
+
+    if X.empty:
+        raise ValueError(
+            "No events have a final CDM strictly later than "
+            "their eligible prediction snapshot."
+        )
+
+    final_labels = final_rows["risk"]
 
     y = pd.DataFrame(
         {
             "final_risk": final_labels,
-        }
+        },
+        index=eligible_event_ids,
     )
 
     # -30 is treated as a dataset risk-floor outcome,
@@ -209,8 +232,8 @@ def build_esa_training_dataset(
         atol=1e-9,
     )
 
-    # Keep only events with eligible feature snapshots.
-    y = y.loc[X.index]
+    # Both feature and label populations now contain only events
+    # with a genuine later outcome CDM.
 
     if not X.index.equals(y.index):
         raise ValueError(
@@ -226,7 +249,11 @@ def build_esa_training_dataset(
         prediction_cutoff_days
     )
     y.attrs["target_definition"] = (
-        "Final event risk from the complete CDM history"
+        "Final event risk from a CDM strictly later than the "
+        "selected eligible prediction snapshot"
+    )
+    y.attrs["training_event_filter"] = (
+        "Exclude events without a later final-outcome CDM"
     )
 
     return X, y

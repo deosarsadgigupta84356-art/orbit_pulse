@@ -109,3 +109,61 @@ def test_no_eligible_events_is_rejected(sample_esa_data):
             sample_esa_data,
             prediction_cutoff_days=10,
         )
+
+def test_training_excludes_events_without_strictly_later_outcomes(
+    sample_esa_data,
+):
+    extra_events = pd.DataFrame({
+        "event_id": ["D", "E", "E"],
+        "mission_id": [104, 105, 105],
+        "time_to_tca": [3.0, 2.5, 2.5],
+        "risk": [-11.0, -13.0, -14.0],
+        "miss_distance": [11000.0, 13000.0, 12500.0],
+        "c_object_type": ["DEBRIS", "PAYLOAD", "PAYLOAD"],
+    })
+
+    data = pd.concat(
+        [sample_esa_data, extra_events],
+        ignore_index=True,
+    )
+
+    X_train, y_train = build_esa_training_dataset(data)
+
+    # D has only one eligible CDM. E has tied CDM times.
+    # Neither has a strictly later final outcome.
+    assert "D" not in X_train.index
+    assert "E" not in X_train.index
+    assert "D" not in y_train.index
+    assert "E" not in y_train.index
+
+    # Inference must still be able to produce features for both.
+    X_inference = build_esa_event_features(data)
+    assert "D" in X_inference.index
+    assert "E" in X_inference.index
+
+    assert X_train.index.equals(y_train.index)
+
+
+def test_every_training_label_comes_from_a_strictly_later_cdm(
+    sample_esa_data,
+):
+    X_train, y_train = build_esa_training_dataset(sample_esa_data)
+
+    final_times = (
+        sample_esa_data
+        .sort_values(
+            ["event_id", "time_to_tca"],
+            ascending=[True, True],
+            kind="stable",
+        )
+        .groupby("event_id", sort=False)
+        .head(1)
+        .set_index("event_id")["time_to_tca"]
+    )
+
+    assert X_train.index.equals(y_train.index)
+    assert (
+        final_times.loc[X_train.index].to_numpy()
+        < X_train["time_to_tca"].to_numpy()
+    ).all()
+

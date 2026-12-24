@@ -10,6 +10,16 @@ import streamlit as st
 from src.esa_data import load_esa_test_data
 from src.esa_predict import ESATwoStagePredictor
 from src.esa_features import build_esa_event_features
+from src.orbital_covariance import (
+    reconstruct_object_covariance,
+    combine_independent_covariances,
+)
+from src.lidar_ekf import LidarEKF
+from src.multi_sensor_fusion import (
+    SensorGeometry,
+    simulate_multi_sensor_measurements,
+    iterated_joint_lidar_update,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -585,9 +595,10 @@ def render_esa_evidence(workspace):
     predictions = workspace["predictions"]
     features = workspace["features"].reset_index()
 
-    st.title("Evidence & Explanation")
+    st.title("Evidence, Uncertainty & Explanation")
     st.caption(
-        "ESA model input evidence | Two-stage event-level risk inference"
+        "Historical ESA CDM evidence | Model output | "
+        "Physical covariance | Observation coverage"
     )
 
     selected_event = select_esa_event(
@@ -597,57 +608,270 @@ def render_esa_evidence(workspace):
     if selected_event is None:
         return
 
-    prediction = predictions[
+    prediction_match = predictions[
         predictions["event_id"].astype(str) == selected_event
-    ].iloc[0]
-
+    ]
     feature_match = features[
         features["event_id"].astype(str) == selected_event
     ]
 
-    if feature_match.empty:
-        st.error("No eligible model input record found.")
+    if prediction_match.empty or feature_match.empty:
+        st.error("Prediction or eligible model-input evidence is unavailable.")
         return
 
+    prediction = prediction_match.iloc[0]
     evidence = feature_match.iloc[0]
-    covariance_columns = [
-        "t_sigma_r",
-        "t_sigma_t",
-        "t_sigma_n",
-        "c_sigma_r",
-        "c_sigma_t",
-        "c_sigma_n",
-        "t_sigma_rdot",
-        "t_sigma_tdot",
-        "t_sigma_ndot",
-        "c_sigma_rdot",
-        "c_sigma_tdot",
-        "c_sigma_ndot",
+
+    event_history = inputs[
+        inputs["event_id"].astype(str) == selected_event
+    ].copy()
+
+    if event_history.empty:
+        st.error("Historical CDM records are unavailable for this event.")
+        return
+
+    event_history["time_to_tca"] = pd.to_numeric(
+        event_history["time_to_tca"],
+        errors="coerce",
+    )
+    event_history = event_history.dropna(
+        subset=["time_to_tca"]
+    ).sort_values(
+        "time_to_tca",
+        ascending=True,
+        kind="stable",
+    )
+
+    selected_time = float(evidence["time_to_tca"])
+    selected_rows = event_history[
+        np.isclose(
+            event_history["time_to_tca"].to_numpy(dtype=float),
+            selected_time,
+            rtol=1e-9,
+            atol=1e-9,
+        )
     ]
 
-    covariance_rows = [
-        {
-            "Feature": column,
-            "Selected input value": evidence[column],
-        }
-        for column in covariance_columns
-        if column in evidence.index
-    ]
+    if selected_rows.empty:
+        st.error(
+            "The selected model-input CDM could not be matched "
+            "to its source record."
+        )
+        return
+
+    selected_cdm = selected_rows.iloc[0]
+
+    st.info(
+        "Historical offline inference. The model uses the latest eligible "
+        "CDM at or beyond the configured prediction cutoff. The displayed "
+        "model output is not a live collision probability or operational "
+        "maneuver recommendation."
+    )
+
+    # --------------------------------------------------------------
+    # 1. Model output: keep prediction separate from physical evidence.
+    # --------------------------------------------------------------
+    st.header("1. Model prediction")
+
+    predicted_risk = float(prediction["predicted_final_risk"])
+    predicted_floor = bool(prediction["predicted_risk_floor"])
+    cutoff_days = float(prediction["prediction_cutoff_days"])
+
+    model_col_1, model_col_2, model_col_3 = st.columns(3)
+
+    model_col_1.metric(
+        "Predicted final log-risk",
+        f"{predicted_risk:.4f}",
+    )
+    model_col_2.metric(
+        "Risk-floor classification",
+        "At / below floor" if predicted_floor else "Above floor",
+    )
+    model_col_3.metric(
+        "Selected CDM TCA",
+        f"{selected_time:.4f} days",
+    )
+
+    if predicted_floor:
+        st.warning(
+            f"The classifier assigned this event to the risk-floor class. "
+            f"The predictor therefore outputs the configured floor "
+            f"({predicted_risk:.4f}) instead of running the conditional "
+            "regression stage. This is a floor-class output, not a precise "
+            "continuous estimate of the event's underlying risk."
+        )
+    else:
+        st.caption(
+            "The classifier assigned this event above the risk floor; "
+            "the conditional regression stage supplied the displayed "
+            "final log-risk estimate."
+        )
+
+    st.caption(
+        f"Prediction target: {prediction.get('prediction_target', 'final event log-risk')} | "
+        f"Prediction cutoff: {cutoff_days:.2f} days | "
+        f"Model: {prediction.get('model_name', 'ESA Two-Stage Risk Model')}"
+    )
+
+    st.warning(
+        "A model log-risk score is not itself a calibrated probability, "
+        "a physical collision probability (Pc), or a confidence percentage. "
+        "No event-specific prediction interval or calibrated confidence "
+        "estimate is available in this model output."
+    )
+
+    # --------------------------------------------------------------
+    # 2. Physical covariance: validate both objects independently.
+    # --------------------------------------------------------------
+    st.divider()
+    st.header("2. Physical state uncertainty")
+
+    target_covariance = reconstruct_object_covariance(
+        selected_cdm,
+        "t",
+    )
+    chaser_covariance = reconstruct_object_covariance(
+        selected_cdm,
+        "c",
+    )
+    relative_covariance = combine_independent_covariances(
+        target_covariance,
+        chaser_covariance,
+    )
+
+    covariance_status = pd.DataFrame(
+        [
+            {
+                "Object": "Target",
+                "Validation status": target_covariance.status,
+                "Correction applied": target_covariance.correction_applied,
+                "Minimum correlation eigenvalue": (
+                    target_covariance.minimum_correlation_eigenvalue
+                ),
+                "Diagnostic": target_covariance.message,
+            },
+            {
+                "Object": "Chaser",
+                "Validation status": chaser_covariance.status,
+                "Correction applied": chaser_covariance.correction_applied,
+                "Minimum correlation eigenvalue": (
+                    chaser_covariance.minimum_correlation_eigenvalue
+                ),
+                "Diagnostic": chaser_covariance.message,
+            },
+            {
+                "Object": "Relative state",
+                "Validation status": relative_covariance.status,
+                "Correction applied": relative_covariance.correction_applied,
+                "Minimum correlation eigenvalue": (
+                    relative_covariance.minimum_correlation_eigenvalue
+                ),
+                "Diagnostic": relative_covariance.message,
+            },
+        ]
+    )
 
     st.dataframe(
-        pd.DataFrame(covariance_rows),
+        covariance_status,
         use_container_width=True,
         hide_index=True,
     )
 
-    st.caption(
-        "Position covariance determinants are represented in log10 form "
-        "in the model feature matrix to maintain numerical stability. "
-        "Sigma fields retain their dataset units."
-    )
+    accepted_covariance_statuses = {
+        "valid",
+        "corrected_near_psd",
+    }
 
+    object_covariance_results = [
+        ("Target", target_covariance),
+        ("Chaser", chaser_covariance),
+    ]
+
+    sigma_rows = []
+    for object_name, result in object_covariance_results:
+        if (
+            result.status not in accepted_covariance_statuses
+            or result.covariance is None
+        ):
+            continue
+
+        diagonal = np.diag(result.covariance)
+        if not np.isfinite(diagonal).all() or np.any(diagonal < 0):
+            continue
+
+        sigma_values = np.sqrt(diagonal)
+        for component, value, unit in zip(
+            ("R", "T", "N", "R-dot", "T-dot", "N-dot"),
+            sigma_values,
+            ("m", "m", "m", "m/s", "m/s", "m/s"),
+        ):
+            sigma_rows.append(
+                {
+                    "Object": object_name,
+                    "State component": component,
+                    "Standard deviation": float(value),
+                    "Unit": unit,
+                }
+            )
+
+    if sigma_rows:
+        st.subheader("Validated state standard deviations")
+        st.dataframe(
+            pd.DataFrame(sigma_rows),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.warning(
+            "No object covariance passed validation for this CDM. "
+            "State standard deviations are not reported as valid."
+        )
+
+    if (
+        relative_covariance.status in accepted_covariance_statuses
+        and relative_covariance.covariance is not None
+    ):
+        relative_matrix = relative_covariance.covariance
+        position_aggregate = float(
+            np.sqrt(np.trace(relative_matrix[:3, :3]))
+        )
+        velocity_aggregate = float(
+            np.sqrt(np.trace(relative_matrix[3:, 3:]))
+        )
+
+        relative_col_1, relative_col_2 = st.columns(2)
+        relative_col_1.metric(
+            "Relative position covariance aggregate",
+            f"{position_aggregate:,.3f} m",
+        )
+        relative_col_2.metric(
+            "Relative velocity covariance aggregate",
+            f"{velocity_aggregate:,.6f} m/s",
+        )
+
+        st.caption(
+            "These are square roots of covariance-block traces. "
+            "They summarize aggregate covariance scale; they are not "
+            "per-axis standard deviations, confidence intervals, or "
+            "collision probabilities."
+        )
+        st.caption(
+            "Relative covariance is formed as P_target + P_chaser under "
+            "an independence assumption because cross-object covariance "
+            "is not supplied by this dataset."
+        )
+    else:
+        st.warning(
+            "Relative-state covariance is unavailable because one or both "
+            "object covariance inputs failed validation. No fallback "
+            "identity covariance or fabricated uncertainty value is used."
+        )
+
+    # --------------------------------------------------------------
+    # 3. Observation quality and source-field coverage.
+    # --------------------------------------------------------------
     st.divider()
-    st.subheader("Observation Quality Evidence")
+    st.header("3. Observation quality evidence")
 
     quality_columns = [
         "t_obs_available",
@@ -664,53 +888,293 @@ def render_esa_evidence(workspace):
         "c_actual_od_span",
     ]
 
-    quality_rows = [
+    quality_labels = {
+        "t_obs_available": "Target observations available",
+        "t_obs_used": "Target observations used",
+        "t_residuals_accepted": "Target residuals accepted (%)",
+        "t_weighted_rms": "Target weighted RMS",
+        "t_recommended_od_span": "Target recommended OD span",
+        "t_actual_od_span": "Target actual OD span",
+        "c_obs_available": "Chaser observations available",
+        "c_obs_used": "Chaser observations used",
+        "c_residuals_accepted": "Chaser residuals accepted (%)",
+        "c_weighted_rms": "Chaser weighted RMS",
+        "c_recommended_od_span": "Chaser recommended OD span",
+        "c_actual_od_span": "Chaser actual OD span",
+    }
+
+    quality_rows = []
+    for column in quality_columns:
+        if column not in selected_cdm.index:
+            continue
+
+        value = selected_cdm[column]
+        quality_rows.append(
+            {
+                "Evidence": quality_labels.get(column, column),
+                "Selected CDM value": value,
+                "Status": (
+                    "Missing"
+                    if pd.isna(value)
+                    else "Present in source CDM"
+                ),
+            }
+        )
+
+    if quality_rows:
+        st.dataframe(
+            pd.DataFrame(quality_rows),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    quality_flags = []
+    for prefix, label in (("t", "Target"), ("c", "Chaser")):
+        available = selected_cdm.get(f"{prefix}_obs_available", np.nan)
+        used = selected_cdm.get(f"{prefix}_obs_used", np.nan)
+        accepted = selected_cdm.get(
+            f"{prefix}_residuals_accepted",
+            np.nan,
+        )
+        rms = selected_cdm.get(f"{prefix}_weighted_rms", np.nan)
+
+        if pd.isna(available) or pd.isna(used):
+            quality_flags.append(
+                f"{label}: observation-count evidence is incomplete."
+            )
+        elif float(available) <= 0 or float(used) <= 0:
+            quality_flags.append(
+                f"{label}: zero or invalid observation count is reported."
+            )
+        elif float(used) > float(available):
+            quality_flags.append(
+                f"{label}: used observation count exceeds available count; "
+                "source values require review."
+            )
+
+        if pd.isna(accepted):
+            quality_flags.append(
+                f"{label}: residual-acceptance evidence is missing."
+            )
+        elif not 0 <= float(accepted) <= 100:
+            quality_flags.append(
+                f"{label}: residual-acceptance percentage is outside [0, 100]."
+            )
+
+        if pd.isna(rms):
+            quality_flags.append(
+                f"{label}: weighted RMS evidence is missing."
+            )
+
+    if quality_flags:
+        st.warning("Observation evidence flags")
+        for flag in quality_flags:
+            st.write(f"- {flag}")
+    else:
+        st.success(
+            "The selected CDM contains the checked observation-count, "
+            "residual-acceptance, and weighted-RMS fields. Their presence "
+            "does not independently certify measurement quality."
+        )
+
+    # --------------------------------------------------------------
+    # 4. Missing source fields and covariance input coverage.
+    # --------------------------------------------------------------
+    st.divider()
+    st.header("4. Missing and unavailable input evidence")
+
+    missing_fields = selected_cdm[
+        selected_cdm.isna()
+    ].index.tolist()
+
+    missing_col_1, missing_col_2 = st.columns(2)
+    missing_col_1.metric(
+        "Missing fields in selected CDM",
+        f"{len(missing_fields)} / {len(inputs.columns)}",
+    )
+    missing_col_2.metric(
+        "Available fields",
+        f"{len(inputs.columns) - len(missing_fields)} / {len(inputs.columns)}",
+    )
+
+    if missing_fields:
+        st.write("Missing source fields:")
+        st.write(", ".join(missing_fields))
+    else:
+        st.success("No missing fields in this selected source CDM.")
+
+    covariance_input_fields = [
+        f"{prefix}_sigma_{component}"
+        for prefix in ("t", "c")
+        for component in ("r", "t", "n", "rdot", "tdot", "ndot")
+    ]
+    covariance_input_fields += [
+        f"{prefix}_{field}"
+        for prefix in ("t", "c")
+        for field in (
+            "ct_r", "cn_r", "cn_t",
+            "crdot_r", "crdot_t", "crdot_n",
+            "ctdot_r", "ctdot_t", "ctdot_n", "ctdot_rdot",
+            "cndot_r", "cndot_t", "cndot_n",
+            "cndot_rdot", "cndot_tdot",
+        )
+    ]
+
+    covariance_missing = [
+        column
+        for column in covariance_input_fields
+        if column not in selected_cdm.index
+        or pd.isna(selected_cdm.get(column, np.nan))
+    ]
+
+    st.write(
+        f"Covariance reconstruction inputs missing in this CDM: "
+        f"{len(covariance_missing)} / {len(covariance_input_fields)}."
+    )
+    if covariance_missing:
+        st.write(", ".join(covariance_missing))
+
+    st.caption(
+        "The dataset and preprocessing pipeline may contain missing "
+        "features. Missing source values are not treated as observed "
+        "measurements. A missing covariance input can prevent a valid "
+        "physical uncertainty reconstruction."
+    )
+
+    # --------------------------------------------------------------
+    # 5. CDM record cadence: not proof of continuous tracking.
+    # --------------------------------------------------------------
+    st.divider()
+    st.header("5. CDM reporting cadence and record gaps")
+
+    tca_values = event_history["time_to_tca"].to_numpy(dtype=float)
+    if len(tca_values) >= 2:
+        # Sorted countdown values differ by the elapsed interval between
+        # consecutive records, irrespective of sort direction.
+        gap_hours = np.abs(np.diff(tca_values)) * 24.0
+        gap_hours = gap_hours[np.isfinite(gap_hours)]
+
+        if len(gap_hours):
+            gap_col_1, gap_col_2, gap_col_3, gap_col_4 = st.columns(4)
+            gap_col_1.metric("CDM records", f"{len(tca_values):,}")
+            gap_col_2.metric(
+                "Median record gap",
+                f"{np.median(gap_hours):.2f} h",
+            )
+            gap_col_3.metric(
+                "Largest record gap",
+                f"{np.max(gap_hours):.2f} h",
+            )
+            gap_col_4.metric(
+                "Gaps over 24 hours",
+                f"{int(np.sum(gap_hours > 24.0)):,}",
+            )
+
+            gap_frame = pd.DataFrame(
+                {
+                    "Gap number": np.arange(1, len(gap_hours) + 1),
+                    "CDM reporting gap (hours)": gap_hours,
+                }
+            )
+            st.dataframe(
+                gap_frame.sort_values(
+                    "CDM reporting gap (hours)",
+                    ascending=False,
+                ).head(10),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            st.caption(
+                "The gaps above are calculated from differences between "
+                "consecutive time_to_tca values in the available CDM record. "
+                "They describe reporting cadence in this dataset, not proven "
+                "periods without spacecraft tracking or sensor observations. "
+                "The 24-hour marker is a descriptive review threshold, not "
+                "a validated operational limit."
+            )
+        else:
+            st.info("No usable consecutive CDM reporting intervals were found.")
+    else:
+        st.info(
+            "Fewer than two usable CDM records are available; "
+            "a reporting-gap statistic cannot be calculated."
+        )
+
+    # --------------------------------------------------------------
+    # 6. Competing hypotheses: only report if evidence exists.
+    # --------------------------------------------------------------
+    st.divider()
+    st.header("6. Competing hypotheses and evidence limits")
+
+    st.info(
+        "Independent alternative orbit solutions, separate sensor-derived "
+        "state estimates, or multiple independently evaluated event "
+        "hypotheses are not provided in this selected public CDM record. "
+        "The dashboard therefore does not invent competing trajectories, "
+        "assign unsupported hypothesis probabilities, or rank hypothetical "
+        "collision scenarios."
+    )
+
+    st.caption(
+        "The target and chaser covariance matrices describe uncertainty "
+        "within the supplied state estimates. They are not independent "
+        "alternative orbit hypotheses. The model's risk-floor classification "
+        "is also not a competing physical explanation."
+    )
+
+    # --------------------------------------------------------------
+    # 7. Existing feature evidence retained for traceability.
+    # --------------------------------------------------------------
+    st.divider()
+    st.header("7. Selected model-input covariance features")
+
+    feature_columns = [
+        "t_sigma_r",
+        "t_sigma_t",
+        "t_sigma_n",
+        "c_sigma_r",
+        "c_sigma_t",
+        "c_sigma_n",
+        "t_sigma_rdot",
+        "t_sigma_tdot",
+        "t_sigma_ndot",
+        "c_sigma_rdot",
+        "c_sigma_tdot",
+        "c_sigma_ndot",
+        "t_position_covariance_det_log10",
+        "c_position_covariance_det_log10",
+    ]
+
+    feature_rows = [
         {
             "Feature": column,
-            "Selected input value": evidence[column],
+            "Selected model-input value": evidence[column],
         }
-        for column in quality_columns
+        for column in feature_columns
         if column in evidence.index
     ]
 
-    st.dataframe(
-        pd.DataFrame(quality_rows),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    st.divider()
-    st.subheader("Missing Input Evidence")
-
-    selected_input = inputs[
-        (inputs["event_id"].astype(str) == selected_event)
-        & np.isclose(
-            inputs["time_to_tca"],
-            float(evidence["time_to_tca"]),
+    if feature_rows:
+        st.dataframe(
+            pd.DataFrame(feature_rows),
+            use_container_width=True,
+            hide_index=True,
         )
-    ]
-
-    if not selected_input.empty:
-        missing_count = int(selected_input.iloc[0].isna().sum())
-        st.metric(
-            "Missing fields in selected source CDM",
-            f"{missing_count} / {len(inputs.columns)}",
-        )
-
-        missing_fields = (
-            selected_input.iloc[0][selected_input.iloc[0].isna()]
-            .index.tolist()
-        )
-
-        if missing_fields:
-            st.write("Missing fields:", ", ".join(missing_fields))
-        else:
-            st.success("No missing fields in this selected source CDM.")
 
     st.caption(
-        "The trained preprocessing pipeline handles missing values. "
-        "Missing source values are not silently presented as observed measurements."
+        "Position covariance determinants are represented in log10 form "
+        "in the model feature matrix. Sigma fields retain their dataset "
+        "units. The model feature matrix and the separately validated "
+        "physical covariance reconstruction serve different purposes."
     )
+
+    st.caption(
+        "The trained preprocessing pipeline handles missing feature values. "
+        "That does not convert missing source evidence into measured data."
+    )
+
+
 def render_esa_model_performance(workspace):
     metrics = workspace["metrics"]
     metadata = workspace["metadata"]
@@ -1508,6 +1972,425 @@ def render_esa_geometry(workspace):
         "are historical offline research predictions."
     )
 
+
+def render_esa_multi_sensor_fusion(workspace):
+    """Run a clearly labelled simulated multi-sensor LiDAR fusion pass."""
+
+    inputs = workspace["inputs"]
+    predictions = workspace["predictions"]
+
+    st.title("Multi-Sensor Fusion")
+    st.caption(
+        "Historical ESA relative-state covariance + hypothetical simulated "
+        "LiDAR measurements | Offline research demonstration"
+    )
+
+    st.warning(
+        "SIMULATION ONLY ? These sensors and measurements are hypothetical. "
+        "They are not historical ESA observations, deployed LiDAR hardware, "
+        "or operational tracking data."
+    )
+
+    selected_event = select_esa_event(
+        predictions,
+        "esa_fusion_event",
+    )
+    if selected_event is None:
+        return
+
+    event_rows = inputs[
+        inputs["event_id"].astype(str) == str(selected_event)
+    ].copy()
+
+    if event_rows.empty:
+        st.error("No public ESA CDM records were found for this event.")
+        return
+
+    event_rows["time_to_tca"] = pd.to_numeric(
+        event_rows["time_to_tca"],
+        errors="coerce",
+    )
+
+    eligible_rows = event_rows[
+        event_rows["time_to_tca"] >= 2.0
+    ].copy()
+
+    if eligible_rows.empty:
+        st.error(
+            "This event has no CDM at or beyond the required 48-hour "
+            "prediction boundary."
+        )
+        return
+
+    # Match the feature builder: smallest eligible time_to_tca is the
+    # latest observation that still respects the prediction cutoff.
+    selected_cdm = (
+        eligible_rows
+        .sort_values("time_to_tca", ascending=True, kind="stable")
+        .iloc[0]
+    )
+
+    st.subheader("Selected historical ESA state")
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Event ID", str(selected_event))
+    col2.metric(
+        "Selected CDM time to TCA",
+        f"{float(selected_cdm['time_to_tca']):.3f} days",
+    )
+    col3.metric(
+        "Eligible CDMs in event",
+        f"{len(eligible_rows):,}",
+    )
+
+    try:
+        initial_state = np.asarray(
+            [
+                selected_cdm["relative_position_r"],
+                selected_cdm["relative_position_t"],
+                selected_cdm["relative_position_n"],
+                selected_cdm["relative_velocity_r"],
+                selected_cdm["relative_velocity_t"],
+                selected_cdm["relative_velocity_n"],
+            ],
+            dtype=np.float64,
+        )
+
+        if not np.isfinite(initial_state).all():
+            raise ValueError(
+                "The selected ESA relative-state components contain "
+                "missing or non-finite values."
+            )
+
+    except (KeyError, TypeError, ValueError) as exc:
+        st.error(f"Unable to construct the ESA relative state: {exc}")
+        return
+
+    st.markdown("**Initial relative state ? local RTN frame**")
+    state_table = pd.DataFrame(
+        {
+            "Component": ["R", "T", "N", "R-dot", "T-dot", "N-dot"],
+            "Value": initial_state,
+            "Unit": ["m", "m", "m", "m/s", "m/s", "m/s"],
+        }
+    )
+    st.dataframe(state_table, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("ESA covariance reconstruction")
+
+    target_covariance = reconstruct_object_covariance(
+        selected_cdm,
+        "t",
+    )
+    chaser_covariance = reconstruct_object_covariance(
+        selected_cdm,
+        "c",
+    )
+
+    cov_col1, cov_col2 = st.columns(2)
+    cov_col1.metric("Target covariance", target_covariance.status)
+    cov_col2.metric("Chaser covariance", chaser_covariance.status)
+
+    with st.expander("Covariance validation diagnostics"):
+        st.write("**Target:**", target_covariance.message)
+        st.write("**Chaser:**", chaser_covariance.message)
+
+        if target_covariance.correction_applied:
+            st.info(
+                "A small numerical PSD correction was applied to the "
+                "target correlation matrix. Its supplied variances "
+                "were preserved."
+            )
+
+        if chaser_covariance.correction_applied:
+            st.info(
+                "A small numerical PSD correction was applied to the "
+                "chaser correlation matrix. Its supplied variances "
+                "were preserved."
+            )
+
+    relative_covariance = combine_independent_covariances(
+        target_covariance,
+        chaser_covariance,
+    )
+
+    if relative_covariance.status not in {"valid", "corrected_near_psd"}:
+        st.error(
+            "Fusion cannot run because the relative covariance failed "
+            "validation: "
+            + relative_covariance.status
+        )
+        st.caption(relative_covariance.message)
+        st.info(
+            "No identity covariance or substitute uncertainty has been "
+            "fabricated. Select another ESA event with valid covariance data."
+        )
+        return
+
+    if relative_covariance.covariance is None:
+        st.error("Validated relative covariance is unavailable.")
+        return
+
+    st.success(
+        "Relative covariance validated. Target and chaser covariance "
+        "were added under an explicit independence assumption."
+    )
+    st.caption(
+        "ESA does not provide cross-object covariance here. "
+        "P(relative) = P(target) + P(chaser) assumes independent errors."
+    )
+
+    st.divider()
+    st.subheader("Hypothetical sensor configuration")
+
+    sensors = [
+        SensorGeometry("Sensor A", (0.0, 0.0, 0.0), 5.0, 0.05),
+        SensorGeometry("Sensor B", (100.0, 0.0, 0.0), 5.0, 0.05),
+        SensorGeometry("Sensor C", (0.0, 100.0, 0.0), 5.0, 0.05),
+        SensorGeometry("Sensor D", (0.0, 0.0, 100.0), 5.0, 0.05),
+    ]
+
+    sensor_table = pd.DataFrame(
+        [
+            {
+                "Sensor": sensor.sensor_id,
+                "R (m)": sensor.position_rtn_m[0],
+                "T (m)": sensor.position_rtn_m[1],
+                "N (m)": sensor.position_rtn_m[2],
+                "Range noise ? (m)": sensor.range_noise_std_m,
+                "Range-rate noise ? (m/s)": sensor.range_rate_noise_std_mps,
+            }
+            for sensor in sensors
+        ]
+    )
+    st.dataframe(sensor_table, use_container_width=True, hide_index=True)
+
+    st.caption(
+        "Sensor coordinates are abstract positions in the local RTN frame, "
+        "not actual ground stations or spacecraft locations. Each sensor "
+        "generates one simulated range and range-rate observation."
+    )
+
+    st.divider()
+    st.subheader("Run simulated measurement pass")
+
+    seed = st.number_input(
+        "Random seed (reproducible simulation)",
+        min_value=0,
+        max_value=2147483647,
+        value=20261224,
+        step=1,
+        key="esa_fusion_seed",
+    )
+
+    run_pass = st.button(
+        "Run simulated LiDAR fusion pass",
+        type="primary",
+        key="esa_run_fusion_pass",
+        use_container_width=True,
+    )
+
+    if run_pass:
+        # Remove any previous result before attempting a new pass.
+        st.session_state.pop("esa_fusion_result", None)
+        try:
+            filter_instance = LidarEKF(
+                initial_state,
+                relative_covariance.covariance,
+                acceleration_noise_std=0.01,
+            )
+
+            measurements = simulate_multi_sensor_measurements(
+                initial_state,
+                sensors,
+                timestamp_s=0.0,
+                rng=np.random.default_rng(int(seed)),
+            )
+
+            fusion_result = iterated_joint_lidar_update(
+                filter_instance,
+                measurements,
+                sensors,
+            )
+
+            st.session_state["esa_fusion_result"] = {
+                "event_id": str(selected_event),
+                "seed": int(seed),
+                "measurements": measurements,
+                "result": fusion_result,
+            }
+
+        except Exception as exc:
+            st.error("The simulated fusion pass failed.")
+            st.exception(exc)
+            return
+
+    stored = st.session_state.get("esa_fusion_result")
+
+    if (
+        not stored
+        or stored.get("event_id") != str(selected_event)
+        or stored.get("seed") != int(seed)
+    ):
+        st.info(
+            "Covariance is ready. Run the simulated pass to generate "
+            "noisy sensor measurements and perform the IEKF update."
+        )
+        return
+
+    fusion_result = stored["result"]
+    measurements = stored["measurements"]
+
+    st.caption(
+        f"Simulation seed: {stored['seed']} | "
+        "All measurements below are generated in this session."
+    )
+
+    measurement_table = pd.DataFrame(
+        [
+            {
+                "Sensor": measurement.sensor_id,
+                "Simulated range (m)": measurement.range_m,
+                "Simulated range rate (m/s)": measurement.range_rate_mps,
+                "Timestamp (s)": measurement.timestamp_s,
+                "Source": measurement.source,
+            }
+            for measurement in measurements
+        ]
+    )
+
+    st.markdown("**Generated simulated measurements**")
+    st.dataframe(
+        measurement_table,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.divider()
+    st.subheader("Iterated EKF fusion result")
+
+    status_col1, status_col2, status_col3 = st.columns(3)
+    status_col1.metric(
+        "Converged",
+        "Yes" if fusion_result.converged else "No",
+    )
+    status_col2.metric(
+        "Accepted",
+        "Yes" if fusion_result.accepted else "No",
+    )
+    status_col3.metric(
+        "Iterations",
+        str(fusion_result.iterations),
+    )
+
+    st.write(fusion_result.message)
+
+    if not fusion_result.accepted:
+        st.warning(
+            "The measurement update was not accepted. The prior filter "
+            "state and covariance were not replaced by an invalid result."
+        )
+        return
+
+    position_before = float(
+        np.sqrt(max(fusion_result.position_uncertainty_before_m2, 0.0))
+    )
+    position_after = float(
+        np.sqrt(max(fusion_result.position_uncertainty_after_m2, 0.0))
+    )
+    velocity_before = float(
+        np.sqrt(max(fusion_result.velocity_uncertainty_before_m2ps2, 0.0))
+    )
+    velocity_after = float(
+        np.sqrt(max(fusion_result.velocity_uncertainty_after_m2ps2, 0.0))
+    )
+
+    st.markdown("**Aggregate covariance measure ? square root of covariance trace**")
+    st.caption(
+        "This is an aggregate measure derived from the 3D position and "
+        "velocity covariance blocks. It is not a confidence interval, "
+        "per-axis standard deviation, or collision probability."
+    )
+
+    unc1, unc2 = st.columns(2)
+    unc1.metric(
+        "3D position uncertainty before",
+        f"{position_before:,.3f} m",
+    )
+    unc2.metric(
+        "3D position uncertainty after",
+        f"{position_after:,.3f} m",
+        delta=f"{position_after - position_before:,.3f} m",
+        delta_color="inverse",
+    )
+
+    unc3, unc4 = st.columns(2)
+    unc3.metric(
+        "3D velocity uncertainty before",
+        f"{velocity_before:,.5f} m/s",
+    )
+    unc4.metric(
+        "3D velocity uncertainty after",
+        f"{velocity_after:,.5f} m/s",
+        delta=f"{velocity_after - velocity_before:,.5f} m/s",
+        delta_color="inverse",
+    )
+
+    comparison = pd.DataFrame(
+        {
+            "Quantity": ["Position", "Velocity"],
+            "Before": [position_before, velocity_before],
+            "After": [position_after, velocity_after],
+            "Unit": ["m", "m/s"],
+        }
+    )
+    st.dataframe(comparison, use_container_width=True, hide_index=True)
+
+    st.markdown("**Fused relative state ? local RTN frame**")
+    fused_state = np.asarray(fusion_result.state, dtype=np.float64)
+    fused_table = pd.DataFrame(
+        {
+            "Component": ["R", "T", "N", "R-dot", "T-dot", "N-dot"],
+            "Initial": initial_state,
+            "Fused": fused_state,
+            "Unit": ["m", "m", "m", "m/s", "m/s", "m/s"],
+        }
+    )
+    st.dataframe(fused_table, use_container_width=True, hide_index=True)
+
+    with st.expander("Fusion diagnostics"):
+        st.write("Mahalanobis squared:", fusion_result.mahalanobis_squared)
+        st.write("Objective:", fusion_result.objective)
+        st.write("Normalized step:", fusion_result.normalized_step)
+        st.write("Sensor count:", fusion_result.sensor_count)
+        st.write("Posterior covariance:")
+        st.dataframe(
+            pd.DataFrame(
+                fusion_result.covariance,
+                index=["R", "T", "N", "R-dot", "T-dot", "N-dot"],
+                columns=["R", "T", "N", "R-dot", "T-dot", "N-dot"],
+            ),
+            use_container_width=True,
+        )
+
+    st.divider()
+    st.subheader("Model assumptions and limitations")
+    st.markdown(
+        "- The initial state and covariance come from the selected public ESA CDM.\n"
+        "- Target and chaser errors are treated as independent because "
+        "cross-object covariance is unavailable.\n"
+        "- Four hypothetical sensors produce simulated noisy range and "
+        "range-rate measurements; they are not real observations.\n"
+        "- The filter uses a short-horizon constant-velocity approximation "
+        "in the local RTN frame. It does not model RTN frame rotation, "
+        "orbital perturbations, or full orbit propagation.\n"
+        "- The uncertainty values describe the filter covariance under "
+        "these assumptions. They are not collision probabilities.\n"
+        "- The ESA machine-learning risk prediction is separate from this "
+        "physical-state covariance calculation."
+    )
+
 def render_esa_screen(active_screen):
     screen_renderers = {
         "Mission Overview": render_esa_mission_overview,
@@ -1518,6 +2401,7 @@ def render_esa_screen(active_screen):
         "Model Performance & Ablations": render_esa_model_performance,
         "Audit & Data Quality": render_esa_audit,
         "3D Orbital Intelligence": render_esa_geometry,
+        "Multi-Sensor Fusion": render_esa_multi_sensor_fusion,
     }
 
     renderer = screen_renderers.get(active_screen)

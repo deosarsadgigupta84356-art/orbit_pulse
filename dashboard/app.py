@@ -94,8 +94,11 @@ screens = [
     "Evidence & Explanation",
     "Model Performance & Ablations",
     "Audit & Data Quality",
-    "3D Orbital Intelligence"
+    "3D Orbital Intelligence",
 ]
+
+if selected_data_source == "Historical ESA Dataset":
+    screens.append("Multi-Sensor Fusion")
 
 active_screen = st.sidebar.radio("Console View:", screens, index=0)
 

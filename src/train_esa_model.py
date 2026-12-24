@@ -42,6 +42,7 @@ from sklearn.preprocessing import OneHotEncoder
 
 from src.esa_data import load_esa_training_data
 from src.esa_features import (
+    build_esa_event_features,
     build_esa_training_dataset,
     DEFAULT_PREDICTION_CUTOFF_DAYS,
     RISK_FLOOR,
@@ -56,6 +57,11 @@ REPORT_DIR = PROJECT_ROOT / "reports" / "esa"
 MODEL_PATH = MODEL_DIR / "esa_two_stage_model.joblib"
 METRICS_PATH = REPORT_DIR / "esa_validation_metrics.json"
 METADATA_PATH = MODEL_DIR / "esa_model_metadata.json"
+
+# Candidate artifacts are isolated from the currently deployed model.
+CANDIDATE_MODEL_PATH = MODEL_DIR / "esa_two_stage_model_candidate.joblib"
+CANDIDATE_METRICS_PATH = REPORT_DIR / "esa_validation_metrics_candidate.json"
+CANDIDATE_METADATA_PATH = MODEL_DIR / "esa_model_metadata_candidate.json"
 
 RANDOM_STATE = 42
 VALIDATION_SIZE = 0.20
@@ -166,6 +172,15 @@ def train_and_evaluate_esa_models():
     print("Loading ESA training partition...")
 
     raw = load_esa_training_data()
+
+    # Count all events with an eligible prediction snapshot before
+    # applying the strict later-outcome training filter.
+    eligible_features_before_filter = build_esa_event_features(
+        raw,
+        prediction_cutoff_days=DEFAULT_PREDICTION_CUTOFF_DAYS,
+    )
+    eligible_events_before_filter = len(eligible_features_before_filter)
+    del eligible_features_before_filter
 
     X, y = build_esa_training_dataset(
         raw,
@@ -461,10 +476,34 @@ def train_and_evaluate_esa_models():
         "dataset": "ESA Collision Avoidance Challenge",
         "prediction_cutoff_days": DEFAULT_PREDICTION_CUTOFF_DAYS,
         "risk_floor": RISK_FLOOR,
-        "validation_method": "Stratified event-level holdout",
+        "validation_method": "Non-chronological stratified event-disjoint holdout",
         "validation_fraction": VALIDATION_SIZE,
         "random_state": RANDOM_STATE,
         "total_eligible_events": int(len(X)),
+        "eligible_events_before_later_outcome_filter": int(
+            eligible_events_before_filter
+        ),
+        "excluded_events_without_later_outcome": int(
+            eligible_events_before_filter - len(X)
+        ),
+        "training_event_filter": y.attrs.get(
+            "training_event_filter",
+            "Unspecified",
+        ),
+        "target_definition": y.attrs.get(
+            "target_definition",
+            "Unspecified",
+        ),
+        "risk_floor_class_counts": {
+            "risk_floor": int(y["risk_floor"].sum()),
+            "above_floor": int((~y["risk_floor"]).sum()),
+        },
+        "validation_temporal_scope": (
+            "Non-chronological, event-disjoint stratified holdout. "
+            "The source data does not provide a reliable event calendar "
+            "timestamp for chronological validation."
+        ),
+        "chronological_generalization_established": False,
         "training_events": int(len(X_train)),
         "validation_events": int(len(X_validation)),
         "feature_count": int(len(numeric_columns) + len(categorical_columns)),
@@ -498,9 +537,30 @@ def train_and_evaluate_esa_models():
             "Creative Commons Attribution 4.0 International"
         ),
         "prediction_cutoff_days": DEFAULT_PREDICTION_CUTOFF_DAYS,
-        "target": "Final event-level base-10 logarithmic risk",
+        "target": y.attrs.get(
+            "target_definition",
+            "Unspecified",
+        ),
+        "training_event_filter": y.attrs.get(
+            "training_event_filter",
+            "Unspecified",
+        ),
+        "eligible_events_before_later_outcome_filter": int(
+            eligible_events_before_filter
+        ),
+        "excluded_events_without_later_outcome": int(
+            eligible_events_before_filter - len(X)
+        ),
+        "retained_training_events": int(len(X)),
+        "risk_floor_class_counts": {
+            "risk_floor": int(y["risk_floor"].sum()),
+            "above_floor": int((~y["risk_floor"]).sum()),
+        },
         "risk_floor": RISK_FLOOR,
-        "validation_method": "Stratified event-level holdout",
+        "validation_method": (
+            "Non-chronological stratified event-disjoint holdout"
+        ),
+        "chronological_generalization_established": False,
         "random_state": RANDOM_STATE,
         "feature_count": len(X.columns),
         "training_events": len(X_train),
@@ -509,24 +569,34 @@ def train_and_evaluate_esa_models():
         "operational_status": "Historical ESA Data Model - Offline Inference",
     }
 
-    joblib.dump(model_bundle, MODEL_PATH)
+    model_bundle["training_event_filter"] = y.attrs.get(
+        "training_event_filter",
+        "Unspecified",
+    )
+    model_bundle["target_definition"] = y.attrs.get(
+        "target_definition",
+        "Unspecified",
+    )
 
-    with METRICS_PATH.open(
+    joblib.dump(model_bundle, CANDIDATE_MODEL_PATH)
+
+    with CANDIDATE_METRICS_PATH.open(
         "w",
         encoding="utf-8",
     ) as file:
         json.dump(metrics, file, indent=4)
 
-    with METADATA_PATH.open(
+    with CANDIDATE_METADATA_PATH.open(
         "w",
         encoding="utf-8",
     ) as file:
         json.dump(metadata, file, indent=4)
 
     print("\nMODEL TRAINING COMPLETE")
-    print("Model:", MODEL_PATH)
-    print("Metrics:", METRICS_PATH)
-    print("Metadata:", METADATA_PATH)
+    print("Candidate model:", CANDIDATE_MODEL_PATH)
+    print("Candidate metrics:", CANDIDATE_METRICS_PATH)
+    print("Candidate metadata:", CANDIDATE_METADATA_PATH)
+    print("Existing production artifacts were not overwritten.")
 
     print("\nCLASSIFICATION RESULTS")
     print(json.dumps(metrics["classifier"], indent=4))

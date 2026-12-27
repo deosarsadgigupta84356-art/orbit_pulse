@@ -1985,10 +1985,9 @@ def render_esa_multi_sensor_fusion(workspace):
         "LiDAR measurements | Offline research demonstration"
     )
 
-    st.warning(
-        "SIMULATION ONLY ? These sensors and measurements are hypothetical. "
-        "They are not historical ESA observations, deployed LiDAR hardware, "
-        "or operational tracking data."
+    st.caption(
+        "Demonstration environment: LiDAR measurements are simulated; "
+        "no physical LiDAR hardware or historical ESA sensor observations are connected."
     )
 
     selected_event = select_esa_event(

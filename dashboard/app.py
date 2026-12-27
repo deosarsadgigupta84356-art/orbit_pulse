@@ -864,7 +864,7 @@ elif active_screen == "Evidence & Explanation":
 elif active_screen == "Model Performance & Ablations":
     st.subheader("Model Validation & Mandatory Ablation Analysis")
     st.markdown("*(Strict chronological, event-separated held-out test evaluation)*")
-    st.warning("The bundled evaluation uses a synthetic test fixture. These metrics demonstrate pipeline behaviour only; they are not real-world operational validation.")
+    st.caption("Evaluation note: these metrics use a synthetic test fixture and demonstrate pipeline behaviour only; they are not real-world operational validation.")
 
     # Load evaluation metrics from reports/metrics.json
     metrics_path = str(PROJECT_ROOT / "reports" / "metrics.json")

@@ -99,6 +99,7 @@ screens = [
 
 if selected_data_source == "Historical ESA Dataset":
     screens.append("Multi-Sensor Fusion")
+    screens.append("Maneuver Physics Sandbox")
 
 active_screen = st.sidebar.radio("Console View:", screens, index=0)
 

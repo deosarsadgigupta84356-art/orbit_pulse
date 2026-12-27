@@ -1,4 +1,4 @@
-﻿"""Historical ESA dataset intelligence dashboard."""
+"""Historical ESA dataset intelligence dashboard."""
 
 import json
 from pathlib import Path
@@ -20,6 +20,8 @@ from src.multi_sensor_fusion import (
     simulate_multi_sensor_measurements,
     iterated_joint_lidar_update,
 )
+
+from dashboard.maneuver_view import render_maneuver_physics_sandbox
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -2401,12 +2403,23 @@ def render_esa_screen(active_screen):
         "Audit & Data Quality": render_esa_audit,
         "3D Orbital Intelligence": render_esa_geometry,
         "Multi-Sensor Fusion": render_esa_multi_sensor_fusion,
+        "Maneuver Physics Sandbox": render_maneuver_physics_sandbox,
     }
 
     renderer = screen_renderers.get(active_screen)
 
     if renderer is None:
         st.error(f"Unknown ESA dashboard screen: {active_screen}")
+        return
+
+    # The physics sandbox is independent of historical ESA predictions.
+    # Do not load the ESA workspace just to render hypothetical inputs.
+    if active_screen == "Maneuver Physics Sandbox":
+        try:
+            renderer()
+        except Exception as exc:
+            st.error("Unable to render the maneuver physics sandbox.")
+            st.exception(exc)
         return
 
     try:

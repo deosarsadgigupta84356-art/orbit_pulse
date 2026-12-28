@@ -27,6 +27,7 @@ from src.snapshot_48h import build_all_snapshots, build_48h_snapshot
 from src.feature_engineering import build_dataset_feature_matrix, extract_snapshot_features
 from src.predict import OrbitPulsePredictor
 from dashboard.esa_view import render_esa_screen
+from dashboard.missionguard_view import render_missionguard_360
 from src.audit import record_audit_entry, load_audit_trail, hash_snapshot_inputs
 from dashboard.theme import (
     CUSTOM_CSS, COLOR_BG, COLOR_PANEL, COLOR_ACCENT_CYAN,
@@ -102,6 +103,7 @@ if selected_data_source == "Historical ESA Dataset":
     screens.append("Maneuver Physics Sandbox")
     screens.append("Secondary Conjunction Assessment")
 
+screens.append("MissionGuard 360")
 active_screen = st.sidebar.radio("Console View:", screens, index=0)
 
 # Sidebar Safety Disclaimer
@@ -112,6 +114,11 @@ st.sidebar.markdown(
     "Qualified operators retain final operational authority.</small>",
     unsafe_allow_html=True
 )
+
+# MissionGuard is an independent application destination, not an ESA sub-screen.
+if active_screen == "MissionGuard 360":
+    render_missionguard_360()
+    st.stop()
 
 # Historical ESA Dataset Routing
 if selected_data_source == "Historical ESA Dataset":

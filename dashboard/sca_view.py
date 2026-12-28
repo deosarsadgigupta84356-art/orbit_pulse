@@ -1,6 +1,7 @@
 ﻿"""Secondary Conjunction Assessment: deterministic demos and external catalogues."""
 
 from io import BytesIO
+import hashlib
 
 import numpy as np
 import pandas as pd
@@ -220,6 +221,136 @@ def _parse_catalogue(uploaded_file):
         tuple(to_state(row) for _, row in surrounding_rows.iterrows()),
         frame,
     )
+
+
+def _surrounding_editor_frame(states):
+    """Create an editable table while keeping the primary state separate."""
+    rows = []
+    for state in states:
+        rows.append(
+            {
+                "object_id": state.object_id,
+                "epoch_s": float(state.epoch_s),
+                "x_m": float(state.position_m[0]),
+                "y_m": float(state.position_m[1]),
+                "z_m": float(state.position_m[2]),
+                "vx_m_s": float(state.velocity_m_s[0]),
+                "vy_m_s": float(state.velocity_m_s[1]),
+                "vz_m_s": float(state.velocity_m_s[2]),
+                "frame": state.frame,
+                "include": True,
+            }
+        )
+
+    columns = [
+        "object_id", "epoch_s",
+        "x_m", "y_m", "z_m",
+        "vx_m_s", "vy_m_s", "vz_m_s",
+        "frame", "include",
+    ]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _states_from_surrounding_editor(primary_state, edited_frame):
+    """Validate edited catalogue rows and return included states and exclusions."""
+    required = [
+        "object_id", "epoch_s",
+        "x_m", "y_m", "z_m",
+        "vx_m_s", "vy_m_s", "vz_m_s",
+        "frame", "include",
+    ]
+    missing = [column for column in required if column not in edited_frame.columns]
+    if missing:
+        raise ValueError(f"Editable catalogue is missing columns: {missing}")
+
+    numeric_columns = [
+        "epoch_s", "x_m", "y_m", "z_m",
+        "vx_m_s", "vy_m_s", "vz_m_s",
+    ]
+    included_states = []
+    excluded_ids = []
+    seen_ids = {str(primary_state.object_id).strip()}
+
+    for row_number, (_, row) in enumerate(edited_frame.iterrows(), start=1):
+        values = [row[column] for column in required if column != "include"]
+        is_blank = all(
+            value is None or (
+                isinstance(value, str) and not value.strip()
+            ) or pd.isna(value)
+            for value in values
+        )
+        if is_blank:
+            continue
+
+        raw_id = row["object_id"]
+        if raw_id is None or pd.isna(raw_id) or not str(raw_id).strip():
+            raise ValueError(f"Row {row_number}: object_id is required.")
+        object_id = str(raw_id).strip()
+
+        if object_id in seen_ids:
+            raise ValueError(
+                f"Row {row_number}: duplicate object ID '{object_id}'. "
+                "IDs must also differ from the protected primary object."
+            )
+        seen_ids.add(object_id)
+
+        frame = str(row["frame"]).strip()
+        if frame != SUPPORTED_FRAME:
+            raise ValueError(
+                f"Row {row_number}: frame must be {SUPPORTED_FRAME}; "
+                "frame conversion is not performed."
+            )
+
+        numbers = {}
+        for column in numeric_columns:
+            try:
+                numbers[column] = float(row[column])
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"Row {row_number}: {column} must be a finite number."
+                ) from None
+            if not np.isfinite(numbers[column]):
+                raise ValueError(
+                    f"Row {row_number}: {column} must be a finite number."
+                )
+
+        if not np.isclose(
+            numbers["epoch_s"],
+            float(primary_state.epoch_s),
+            rtol=0.0,
+            atol=1e-6,
+        ):
+            raise ValueError(
+                f"Row {row_number}: epoch_s must match the primary epoch "
+                f"({primary_state.epoch_s:g} s)."
+            )
+
+        include_value = row["include"]
+        include = True if pd.isna(include_value) else bool(include_value)
+
+        state = CartesianObjectState(
+            object_id=object_id,
+            epoch_s=numbers["epoch_s"],
+            position_m=(
+                numbers["x_m"], numbers["y_m"], numbers["z_m"]
+            ),
+            velocity_m_s=(
+                numbers["vx_m_s"], numbers["vy_m_s"], numbers["vz_m_s"]
+            ),
+            frame=frame,
+        )
+
+        if include:
+            included_states.append(state)
+        else:
+            excluded_ids.append(object_id)
+
+    if not included_states:
+        raise ValueError(
+            "At least one surrounding object must be included in the assessment."
+        )
+
+    return tuple(included_states), tuple(excluded_ids)
 
 
 def _interpolate_vector(times, vectors, target_time):
@@ -595,6 +726,7 @@ def render_secondary_conjunction_assessment():
         scenario = scenarios[scenario_name]
         primary_state = scenario["primary"]
         surrounding_states = (scenario["surrounding"],)
+        editor_identity = f"demo:{scenario_name}"
         default_delta_v = scenario["delta_v"]
         expected_classification = scenario["expected"]
         delta_v_widget_scope = f"demo_{scenario_name}"
@@ -645,6 +777,83 @@ def render_secondary_conjunction_assessment():
         )
         default_delta_v = (0.0, 0.0, 0.0)
         delta_v_widget_scope = "external_catalogue"
+        upload_digest = hashlib.sha256(uploaded.getvalue()).hexdigest()
+        editor_identity = f"external:{uploaded.name}:{upload_digest}"
+
+    # The primary state is intentionally not part of the editable table.
+    editor_token = hashlib.sha256(
+        editor_identity.encode("utf-8")
+    ).hexdigest()[:16]
+    editor_data_key = f"sca_surrounding_data_{editor_token}"
+    editor_widget_key = f"sca_surrounding_widget_{editor_token}"
+    editor_identity_key = f"sca_surrounding_identity_{editor_token}"
+
+    if st.session_state.get(editor_identity_key) != editor_identity:
+        st.session_state.pop(editor_widget_key, None)
+        st.session_state[editor_identity_key] = editor_identity
+        st.session_state[editor_data_key] = _surrounding_editor_frame(
+            surrounding_states
+        )
+
+    st.markdown("#### Surrounding-object catalogue")
+    st.caption(
+        "Edit states, add rows, or delete rows. Untick Include to retain an "
+        "object in this catalogue while excluding it from this assessment. "
+        "The primary object is protected and cannot be edited here."
+    )
+
+    edited_catalogue = st.data_editor(
+        st.session_state[editor_data_key],
+        key=editor_widget_key,
+        num_rows="dynamic",
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "object_id": st.column_config.TextColumn(
+                "Object ID", help="Unique identifier for this surrounding object."
+            ),
+            "epoch_s": st.column_config.NumberColumn(
+                "Epoch (s)", format="%.6f"
+            ),
+            "x_m": st.column_config.NumberColumn("X (m)", format="%.3f"),
+            "y_m": st.column_config.NumberColumn("Y (m)", format="%.3f"),
+            "z_m": st.column_config.NumberColumn("Z (m)", format="%.3f"),
+            "vx_m_s": st.column_config.NumberColumn(
+                "VX (m/s)", format="%.6f"
+            ),
+            "vy_m_s": st.column_config.NumberColumn(
+                "VY (m/s)", format="%.6f"
+            ),
+            "vz_m_s": st.column_config.NumberColumn(
+                "VZ (m/s)", format="%.6f"
+            ),
+            "frame": st.column_config.TextColumn("Reference frame"),
+            "include": st.column_config.CheckboxColumn(
+                "Include", default=True,
+                help="Included objects are propagated and assessed."
+            ),
+        },
+    )
+
+    try:
+        surrounding_states, excluded_object_ids = (
+            _states_from_surrounding_editor(primary_state, edited_catalogue)
+        )
+    except Exception as exc:
+        st.error(f"Surrounding catalogue validation failed: {exc}")
+        return
+
+    total_object_count = len(surrounding_states) + len(excluded_object_ids)
+    count_cols = st.columns(3)
+    count_cols[0].metric("Catalogue objects", total_object_count)
+    count_cols[1].metric("Included in assessment", len(surrounding_states))
+    count_cols[2].metric("Excluded from assessment", len(excluded_object_ids))
+
+    if excluded_object_ids:
+        st.caption(
+            "Excluded objects retained in catalogue: "
+            + ", ".join(excluded_object_ids)
+        )
 
     st.markdown("#### Screening configuration")
     col_a, col_b, col_c = st.columns(3)

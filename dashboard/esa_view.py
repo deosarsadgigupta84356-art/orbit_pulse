@@ -22,6 +22,7 @@ from src.multi_sensor_fusion import (
 )
 
 from dashboard.maneuver_view import render_maneuver_physics_sandbox
+from dashboard.sca_view import render_secondary_conjunction_assessment
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -2404,6 +2405,7 @@ def render_esa_screen(active_screen):
         "3D Orbital Intelligence": render_esa_geometry,
         "Multi-Sensor Fusion": render_esa_multi_sensor_fusion,
         "Maneuver Physics Sandbox": render_maneuver_physics_sandbox,
+        "Secondary Conjunction Assessment": render_secondary_conjunction_assessment,
     }
 
     renderer = screen_renderers.get(active_screen)
@@ -2414,11 +2416,14 @@ def render_esa_screen(active_screen):
 
     # The physics sandbox is independent of historical ESA predictions.
     # Do not load the ESA workspace just to render hypothetical inputs.
-    if active_screen == "Maneuver Physics Sandbox":
+    if active_screen in (
+        "Maneuver Physics Sandbox",
+        "Secondary Conjunction Assessment",
+    ):
         try:
             renderer()
         except Exception as exc:
-            st.error("Unable to render the maneuver physics sandbox.")
+            st.error(f"Unable to render {active_screen}.")
             st.exception(exc)
         return
 

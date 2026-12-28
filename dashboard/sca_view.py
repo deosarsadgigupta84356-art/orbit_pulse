@@ -1,0 +1,841 @@
+﻿"""Secondary Conjunction Assessment: deterministic demos and external catalogues."""
+
+from io import BytesIO
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from src.secondary_conjunction import (
+    CartesianObjectState,
+    SCAConfig,
+    SUPPORTED_FRAME,
+    assess_secondary_conjunctions,
+)
+
+
+REQUIRED_COLUMNS = [
+    "object_id", "role", "epoch_s",
+    "x_m", "y_m", "z_m",
+    "vx_m_s", "vy_m_s", "vz_m_s",
+    "frame",
+]
+
+MU_EARTH_M3_S2 = 3.986004418e14
+EARTH_RADIUS_M = 6_378_137.0
+DEMO_DURATION_S = 600.0
+DEMO_SAMPLE_INTERVAL_S = 5.0
+DEMO_INTEGRATION_STEP_S = 1.0
+DEMO_SCREENING_RADIUS_M = 1_000.0
+
+
+def _circular_speed(radius_m):
+    return float(np.sqrt(MU_EARTH_M3_S2 / radius_m))
+
+
+def _demo_scenarios():
+    """Deterministic Cartesian initial states tested with the SCA engine."""
+    radius = 7_000_000.0
+    speed = _circular_speed(radius)
+
+    common_primary = CartesianObjectState(
+        object_id="PRIMARY_DEMO",
+        epoch_s=0.0,
+        position_m=(radius, 0.0, 0.0),
+        velocity_m_s=(0.0, speed, 0.0),
+        frame=SUPPORTED_FRAME,
+    )
+
+    return {
+        "Worsened secondary encounter": {
+            "description": (
+                "The maneuver makes an already screened surrounding-object "
+                "encounter closer. This illustrates why a primary maneuver "
+                "must also be checked against the wider environment."
+            ),
+            "primary": common_primary,
+            "surrounding": CartesianObjectState(
+                object_id="SURROUNDING_DEMO",
+                epoch_s=0.0,
+                position_m=(
+                    radius - 1966.6553639214292,
+                    -2657.9924480745367,
+                    -1486.2387051498117,
+                ),
+                velocity_m_s=(
+                    6.7223121481130725,
+                    speed + 4.887923613183759,
+                    3.8759740067396375,
+                ),
+                frame=SUPPORTED_FRAME,
+            ),
+            "delta_v": (0.0, -0.3, 0.0),
+            "expected": "WORSENED",
+        },
+        "Improved secondary encounter": {
+            "description": (
+                "The maneuver increases the separation from a surrounding "
+                "object. The result is a geometric improvement for this "
+                "secondary encounter only."
+            ),
+            "primary": common_primary,
+            "surrounding": CartesianObjectState(
+                object_id="SURROUNDING_DEMO",
+                epoch_s=0.0,
+                position_m=(radius + 2000.0, 0.0, 0.0),
+                velocity_m_s=(-10.0, speed, 0.0),
+                frame=SUPPORTED_FRAME,
+            ),
+            "delta_v": (0.0, 0.1, 0.0),
+            "expected": "IMPROVED",
+        },
+        "Unchanged secondary encounter": {
+            "description": (
+                "A zero-impulse control case. Baseline and maneuvered "
+                "trajectories should coincide."
+            ),
+            "primary": common_primary,
+            "surrounding": CartesianObjectState(
+                object_id="SURROUNDING_DEMO",
+                epoch_s=0.0,
+                position_m=(radius + 2000.0, 0.0, 0.0),
+                velocity_m_s=(-10.0, speed, 0.0),
+                frame=SUPPORTED_FRAME,
+            ),
+            "delta_v": (0.0, 0.0, 0.0),
+            "expected": "UNCHANGED",
+        },
+    }
+
+
+def _template_csv():
+    speed = _circular_speed(7_000_000.0)
+    example = pd.DataFrame(
+        [
+            {
+                "object_id": "PRIMARY_EXAMPLE",
+                "role": "PRIMARY",
+                "epoch_s": 0.0,
+                "x_m": 7_000_000.0,
+                "y_m": 0.0,
+                "z_m": 0.0,
+                "vx_m_s": 0.0,
+                "vy_m_s": speed,
+                "vz_m_s": 0.0,
+                "frame": SUPPORTED_FRAME,
+            },
+            {
+                "object_id": "SURROUNDING_EXAMPLE",
+                "role": "SURROUNDING",
+                "epoch_s": 0.0,
+                "x_m": 7_002_000.0,
+                "y_m": 0.0,
+                "z_m": 0.0,
+                "vx_m_s": -10.0,
+                "vy_m_s": speed,
+                "vz_m_s": 0.0,
+                "frame": SUPPORTED_FRAME,
+            },
+        ]
+    )
+    return example.to_csv(index=False).encode("utf-8")
+
+
+def _parse_catalogue(uploaded_file):
+    try:
+        frame = pd.read_csv(uploaded_file)
+    except Exception as exc:
+        raise ValueError(f"Unable to read the CSV: {exc}") from exc
+
+    missing = [column for column in REQUIRED_COLUMNS if column not in frame.columns]
+    if missing:
+        raise ValueError(f"Missing required CSV columns: {', '.join(missing)}")
+
+    if frame.empty:
+        raise ValueError("The uploaded catalogue contains no object rows.")
+
+    frame = frame[REQUIRED_COLUMNS].copy()
+
+    if frame["object_id"].isna().any():
+        raise ValueError("Object IDs must not be missing or blank.")
+
+    frame["object_id"] = frame["object_id"].astype(str).str.strip()
+    frame["role"] = frame["role"].astype(str).str.strip().str.upper()
+    frame["frame"] = frame["frame"].astype(str).str.strip()
+
+    if frame["object_id"].eq("").any():
+        raise ValueError("Object IDs must not be blank.")
+
+    if frame["object_id"].duplicated().any():
+        duplicates = frame.loc[
+            frame["object_id"].duplicated(keep=False), "object_id"
+        ].tolist()
+        raise ValueError(f"Duplicate object IDs: {duplicates}")
+
+    if not frame["role"].isin(["PRIMARY", "SURROUNDING"]).all():
+        raise ValueError("role must be PRIMARY or SURROUNDING.")
+
+    if int((frame["role"] == "PRIMARY").sum()) != 1:
+        raise ValueError("The catalogue must contain exactly one PRIMARY row.")
+
+    if int((frame["role"] == "SURROUNDING").sum()) < 1:
+        raise ValueError("At least one SURROUNDING row is required.")
+
+    if not frame["frame"].eq(SUPPORTED_FRAME).all():
+        raise ValueError(
+            f"All rows must declare {SUPPORTED_FRAME}. "
+            "Frame conversion is not performed."
+        )
+
+    numeric_columns = [
+        "epoch_s", "x_m", "y_m", "z_m",
+        "vx_m_s", "vy_m_s", "vz_m_s",
+    ]
+    for column in numeric_columns:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+    if not np.isfinite(frame[numeric_columns].to_numpy(dtype=float)).all():
+        raise ValueError("Epoch, position, and velocity values must all be finite.")
+
+    epochs = frame["epoch_s"].to_numpy(dtype=float)
+    if not np.allclose(epochs, epochs[0], rtol=0.0, atol=1e-6):
+        raise ValueError("All catalogue objects must use the same epoch_s.")
+
+    def to_state(row):
+        return CartesianObjectState(
+            object_id=row["object_id"],
+            epoch_s=float(row["epoch_s"]),
+            position_m=(row["x_m"], row["y_m"], row["z_m"]),
+            velocity_m_s=(row["vx_m_s"], row["vy_m_s"], row["vz_m_s"]),
+            frame=row["frame"],
+        )
+
+    primary_row = frame.loc[frame["role"] == "PRIMARY"].iloc[0]
+    surrounding_rows = frame.loc[frame["role"] == "SURROUNDING"]
+
+    return (
+        to_state(primary_row),
+        tuple(to_state(row) for _, row in surrounding_rows.iterrows()),
+        frame,
+    )
+
+
+def _interpolate_vector(times, vectors, target_time):
+    times = np.asarray(times, dtype=float)
+    vectors = np.asarray(vectors, dtype=float)
+
+    if len(times) == 1:
+        return vectors[0]
+
+    return np.asarray([
+        np.interp(target_time, times, vectors[:, axis])
+        for axis in range(vectors.shape[1])
+    ])
+
+
+def _closest_relative_vector(times, positions, target_time):
+    return _interpolate_vector(times, positions, target_time)
+
+
+def _earth_centred_figure(result, selected):
+    times = np.asarray(result.sample_times_s, dtype=float)
+    baseline_primary = np.asarray(
+        result.baseline_primary_positions_m, dtype=float
+    ) / 1000.0
+    maneuvered_primary = np.asarray(
+        result.maneuvered_primary_positions_m, dtype=float
+    ) / 1000.0
+    surrounding = np.asarray(
+        selected.surrounding_positions_m, dtype=float
+    ) / 1000.0
+
+    figure = go.Figure()
+
+    latitude = np.linspace(-np.pi / 2, np.pi / 2, 24)
+    longitude = np.linspace(0, 2 * np.pi, 48)
+    lon, lat = np.meshgrid(longitude, latitude)
+    earth_radius_km = EARTH_RADIUS_M / 1000.0
+
+    figure.add_trace(
+        go.Surface(
+            x=earth_radius_km * np.cos(lat) * np.cos(lon),
+            y=earth_radius_km * np.cos(lat) * np.sin(lon),
+            z=earth_radius_km * np.sin(lat),
+            colorscale=[[0, "#12365A"], [1, "#245B83"]],
+            opacity=0.48,
+            showscale=False,
+            name="Earth reference sphere",
+            hoverinfo="skip",
+        )
+    )
+
+    figure.add_trace(
+        go.Scatter3d(
+            x=baseline_primary[:, 0],
+            y=baseline_primary[:, 1],
+            z=baseline_primary[:, 2],
+            mode="lines",
+            line={"width": 5, "color": "#38BDF8"},
+            name="Primary baseline",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=maneuvered_primary[:, 0],
+            y=maneuvered_primary[:, 1],
+            z=maneuvered_primary[:, 2],
+            mode="lines",
+            line={"width": 5, "color": "#F59E0B", "dash": "dash"},
+            name="Primary after maneuver",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=surrounding[:, 0],
+            y=surrounding[:, 1],
+            z=surrounding[:, 2],
+            mode="lines",
+            line={"width": 4, "color": "#34D399"},
+            name=f"Surrounding object: {selected.object_id}",
+        )
+    )
+
+    baseline_cpa_time = selected.baseline_closest_approach_s
+    maneuvered_cpa_time = selected.maneuvered_closest_approach_s
+
+    baseline_primary_cpa = _interpolate_vector(
+        times, baseline_primary, baseline_cpa_time
+    )
+    maneuvered_primary_cpa = _interpolate_vector(
+        times, maneuvered_primary, maneuvered_cpa_time
+    )
+    baseline_surrounding_cpa = _interpolate_vector(
+        times, surrounding, baseline_cpa_time
+    )
+    maneuvered_surrounding_cpa = _interpolate_vector(
+        times, surrounding, maneuvered_cpa_time
+    )
+
+    figure.add_trace(
+        go.Scatter3d(
+            x=[baseline_primary_cpa[0]],
+            y=[baseline_primary_cpa[1]],
+            z=[baseline_primary_cpa[2]],
+            mode="markers",
+            marker={"size": 7, "color": "#38BDF8", "symbol": "diamond"},
+            name="Baseline primary at CPA",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=[maneuvered_primary_cpa[0]],
+            y=[maneuvered_primary_cpa[1]],
+            z=[maneuvered_primary_cpa[2]],
+            mode="markers",
+            marker={"size": 7, "color": "#F59E0B", "symbol": "diamond"},
+            name="Maneuvered primary at CPA",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=[baseline_surrounding_cpa[0], maneuvered_surrounding_cpa[0]],
+            y=[baseline_surrounding_cpa[1], maneuvered_surrounding_cpa[1]],
+            z=[baseline_surrounding_cpa[2], maneuvered_surrounding_cpa[2]],
+            mode="markers",
+            marker={"size": 5, "color": "#34D399"},
+            name="Surrounding object at CPA epochs",
+        )
+    )
+
+    figure.update_layout(
+        height=620,
+        margin={"l": 0, "r": 0, "t": 35, "b": 0},
+        legend={"orientation": "h", "y": -0.08},
+        scene={
+            "xaxis_title": "ECI X (km)",
+            "yaxis_title": "ECI Y (km)",
+            "zaxis_title": "ECI Z (km)",
+            "aspectmode": "data",
+            "camera": {"eye": {"x": 1.6, "y": 1.6, "z": 1.1}},
+        },
+        uirevision="orbit-pulse-sca-earth-view",
+    )
+    return figure
+
+
+def _relative_figure(selected, sample_times):
+    times = np.asarray(sample_times, dtype=float)
+    baseline = np.asarray(
+        selected.baseline_relative_positions_m, dtype=float
+    )
+    maneuvered = np.asarray(
+        selected.maneuvered_relative_positions_m, dtype=float
+    )
+
+    if len(times) != len(baseline) or len(times) != len(maneuvered):
+        raise ValueError("Relative trajectories and sample times must align.")
+
+    baseline_cpa = _closest_relative_vector(
+        times, baseline, selected.baseline_closest_approach_s
+    )
+    maneuvered_cpa = _closest_relative_vector(
+        times, maneuvered, selected.maneuvered_closest_approach_s
+    )
+
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter3d(
+            x=baseline[:, 0], y=baseline[:, 1], z=baseline[:, 2],
+            mode="lines",
+            line={"width": 6, "color": "#38BDF8"},
+            name="Baseline relative path",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=maneuvered[:, 0], y=maneuvered[:, 1], z=maneuvered[:, 2],
+            mode="lines",
+            line={"width": 6, "color": "#F59E0B", "dash": "dash"},
+            name="Maneuvered relative path",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=[0.0], y=[0.0], z=[0.0],
+            mode="markers",
+            marker={"size": 7, "color": "#34D399"},
+            name="Surrounding-object origin",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=[baseline_cpa[0]], y=[baseline_cpa[1]], z=[baseline_cpa[2]],
+            mode="markers",
+            marker={"size": 7, "color": "#38BDF8", "symbol": "diamond"},
+            name="Baseline CPA estimate",
+        )
+    )
+    figure.add_trace(
+        go.Scatter3d(
+            x=[maneuvered_cpa[0]], y=[maneuvered_cpa[1]], z=[maneuvered_cpa[2]],
+            mode="markers",
+            marker={"size": 7, "color": "#F59E0B", "symbol": "diamond"},
+            name="Maneuvered CPA estimate",
+        )
+    )
+    figure.update_layout(
+        height=560,
+        margin={"l": 0, "r": 0, "t": 25, "b": 0},
+        legend={"orientation": "h", "y": -0.08},
+        scene={
+            "xaxis_title": "Relative X (m)",
+            "yaxis_title": "Relative Y (m)",
+            "zaxis_title": "Relative Z (m)",
+            "aspectmode": "data",
+        },
+        uirevision=f"orbit-pulse-sca-relative-{selected.object_id}",
+    )
+    return figure
+
+
+def _separation_figure(result, selected, screening_radius):
+    times = np.asarray(result.sample_times_s, dtype=float)
+    baseline = np.asarray(
+        selected.baseline_relative_positions_m, dtype=float
+    )
+    maneuvered = np.asarray(
+        selected.maneuvered_relative_positions_m, dtype=float
+    )
+
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter(
+            x=times,
+            y=np.linalg.norm(baseline, axis=1),
+            mode="lines",
+            name="Baseline separation",
+            line={"width": 3, "color": "#38BDF8"},
+        )
+    )
+    figure.add_trace(
+        go.Scatter(
+            x=times,
+            y=np.linalg.norm(maneuvered, axis=1),
+            mode="lines",
+            name="Maneuvered separation",
+            line={"width": 3, "color": "#F59E0B"},
+        )
+    )
+    figure.add_hline(
+        y=screening_radius,
+        line_dash="dot",
+        line_color="#EF4444",
+        annotation_text="Geometric screening radius",
+    )
+    figure.update_layout(
+        height=360,
+        xaxis_title="Seconds after catalogue epoch",
+        yaxis_title="Separation (m)",
+        margin={"l": 10, "r": 10, "t": 35, "b": 10},
+        legend={"orientation": "h"},
+    )
+    return figure
+
+
+def render_secondary_conjunction_assessment():
+    st.title("Secondary Conjunction Assessment")
+    st.caption(
+        "Compare the surrounding orbital environment before and after "
+        "a hypothetical maneuver of the primary object."
+    )
+
+    st.info(
+        "The built-in scenarios are deterministic simulations for exploring "
+        "the SCA workflow. They are not real satellite ephemerides or "
+        "operational collision predictions."
+    )
+
+    source_mode = st.radio(
+        "Assessment input",
+        ["Built-in demonstration", "External Cartesian catalogue"],
+        horizontal=True,
+        key="sca_input_mode",
+    )
+
+    scenarios = _demo_scenarios()
+    expected_classification = None
+    catalogue = None
+
+    if source_mode == "Built-in demonstration":
+        scenario_name = st.selectbox(
+            "Choose a demonstration scenario",
+            options=list(scenarios.keys()),
+            index=0,
+            key="sca_demo_scenario",
+        )
+        scenario = scenarios[scenario_name]
+        primary_state = scenario["primary"]
+        surrounding_states = (scenario["surrounding"],)
+        default_delta_v = scenario["delta_v"]
+        expected_classification = scenario["expected"]
+        delta_v_widget_scope = f"demo_{scenario_name}"
+
+        st.markdown(f"**Scenario:** {scenario_name}")
+        st.write(scenario["description"])
+        st.caption(
+            "The default impulse reproduces a previously tested deterministic "
+            "case. Changing the impulse recalculates the propagated result."
+        )
+
+    else:
+        with st.expander("External catalogue input", expanded=True):
+            st.write(
+                "Supply one primary object and one or more surrounding objects "
+                "as epoch-aligned Cartesian states. This is not a TLE/OMM upload."
+            )
+            st.download_button(
+                "Download CSV template",
+                data=_template_csv(),
+                file_name="orbit_pulse_sca_catalogue_template.csv",
+                mime="text/csv",
+            )
+            uploaded = st.file_uploader(
+                "Upload Cartesian ephemeris CSV",
+                type=["csv"],
+                key="sca_catalogue_upload",
+            )
+
+        if uploaded is None:
+            st.warning(
+                "No external catalogue supplied. Select the built-in "
+                "demonstration to explore SCA without external data."
+            )
+            return
+
+        try:
+            primary_state, surrounding_states, catalogue = _parse_catalogue(
+                uploaded
+            )
+        except Exception as exc:
+            st.error(f"Catalogue validation failed: {exc}")
+            return
+
+        st.success(
+            f"Catalogue validated: 1 primary and "
+            f"{len(surrounding_states)} surrounding objects."
+        )
+        default_delta_v = (0.0, 0.0, 0.0)
+        delta_v_widget_scope = "external_catalogue"
+
+    st.markdown("#### Screening configuration")
+    col_a, col_b, col_c = st.columns(3)
+
+    with col_a:
+        duration = st.number_input(
+            "Screening duration (s)",
+            min_value=1.0,
+            value=DEMO_DURATION_S,
+            step=60.0,
+            key="sca_duration",
+        )
+        screening_radius = st.number_input(
+            "Geometric screening radius (m)",
+            min_value=1.0,
+            value=DEMO_SCREENING_RADIUS_M,
+            step=100.0,
+            key="sca_radius",
+        )
+
+    with col_b:
+        burn_offset = st.number_input(
+            "Burn time after catalogue epoch (s)",
+            min_value=0.0,
+            value=0.0,
+            step=10.0,
+            key="sca_burn_offset",
+        )
+        sample_interval = st.number_input(
+            "Output sample interval (s)",
+            min_value=1.0,
+            value=DEMO_SAMPLE_INTERVAL_S,
+            step=1.0,
+            key="sca_sample_interval",
+        )
+
+    with col_c:
+        integration_step = st.number_input(
+            "Maximum RK4 integration step (s)",
+            min_value=0.1,
+            value=DEMO_INTEGRATION_STEP_S,
+            step=0.5,
+            key="sca_integration_step",
+        )
+        st.caption(
+            "All demonstration states use a shared epoch of 0 seconds."
+            if source_mode == "Built-in demonstration"
+            else f"Catalogue epoch: {primary_state.epoch_s:g} s"
+        )
+
+    st.markdown("#### Hypothetical RTN impulse on the primary object")
+    dv_r_col, dv_t_col, dv_n_col = st.columns(3)
+
+    with dv_r_col:
+        delta_r = st.number_input(
+            "Radial Delta-v (m/s)",
+            value=float(default_delta_v[0]),
+            step=0.01,
+            format="%.4f",
+            key=f"sca_delta_r_{delta_v_widget_scope}",
+        )
+    with dv_t_col:
+        delta_t = st.number_input(
+            "Transverse Delta-v (m/s)",
+            value=float(default_delta_v[1]),
+            step=0.01,
+            format="%.4f",
+            key=f"sca_delta_t_{delta_v_widget_scope}",
+        )
+    with dv_n_col:
+        delta_n = st.number_input(
+            "Normal Delta-v (m/s)",
+            value=float(default_delta_v[2]),
+            step=0.01,
+            format="%.4f",
+            key=f"sca_delta_n_{delta_v_widget_scope}",
+        )
+
+    epoch = float(primary_state.epoch_s)
+    start_epoch = epoch
+    end_epoch = start_epoch + float(duration)
+    burn_epoch = epoch + float(burn_offset)
+
+    if burn_epoch < start_epoch or burn_epoch > end_epoch:
+        st.error("The burn epoch must fall inside the screening interval.")
+        return
+
+    config = SCAConfig(
+        screening_radius_m=float(screening_radius),
+        sample_interval_s=float(sample_interval),
+        max_integration_step_s=float(integration_step),
+        improvement_tolerance_m=1.0,
+    )
+
+    try:
+        with st.spinner("Propagating primary and surrounding objects..."):
+            result = assess_secondary_conjunctions(
+                primary_state=primary_state,
+                surrounding_states=surrounding_states,
+                screening_start_s=start_epoch,
+                screening_end_s=end_epoch,
+                burn_epoch_s=burn_epoch,
+                delta_v_rtn_m_s=(delta_r, delta_t, delta_n),
+                config=config,
+            )
+    except Exception as exc:
+        st.error(f"SCA calculation failed: {exc}")
+        return
+
+    st.session_state["sca_last_result"] = result
+
+    if result.status != "ASSESSED":
+        st.warning("INSUFFICIENT DATA: no complete assessment was produced.")
+        for item in result.limitations:
+            st.write(f"- {item}")
+        return
+
+    if expected_classification is not None and len(result.encounters) == 1:
+        actual = result.encounters[0].classification
+        if actual == expected_classification:
+            st.caption(
+                f"Built-in scenario check: calculated classification "
+                f"matches the reference case ({actual})."
+            )
+        else:
+            st.caption(
+                f"Customized result: calculated classification is {actual}; "
+                f"the reference case was {expected_classification}."
+            )
+
+    st.success(
+        "Geometric screening completed. This is not a collision-probability assessment."
+    )
+
+    counts = pd.Series(
+        [item.classification for item in result.encounters],
+        dtype="object",
+    ).value_counts()
+
+    metric_cols = st.columns(5)
+    metric_cols[0].metric("Surrounding objects", result.catalogue_object_count)
+    metric_cols[1].metric("New encounters", int(counts.get("NEW", 0)))
+    metric_cols[2].metric("Worsened", int(counts.get("WORSENED", 0)))
+    metric_cols[3].metric("Improved", int(counts.get("IMPROVED", 0)))
+    metric_cols[4].metric("Resolved", int(counts.get("RESOLVED", 0)))
+
+    st.caption(
+        f"Propagation: {result.propagation_model} | "
+        f"Frame: {result.frame} | "
+        f"Applied impulse magnitude: {result.delta_v_m_s:.6f} m/s | "
+        f"Screening interval: {start_epoch:g} to {end_epoch:g} s"
+    )
+
+    if not result.encounters:
+        st.warning("No surrounding objects were assessed.")
+        return
+
+    summary = pd.DataFrame(
+        [
+            {
+                "Object ID": item.object_id,
+                "Baseline CPA (m)": item.baseline_minimum_separation_m,
+                "Baseline CPA epoch (s)": item.baseline_closest_approach_s,
+                "Maneuvered CPA (m)": item.maneuvered_minimum_separation_m,
+                "Maneuvered CPA epoch (s)": item.maneuvered_closest_approach_s,
+                "Change (m)": (
+                    item.maneuvered_minimum_separation_m
+                    - item.baseline_minimum_separation_m
+                ),
+                "Classification": item.classification,
+                "Baseline inside radius": item.baseline_screened,
+                "Maneuvered inside radius": item.maneuvered_screened,
+            }
+            for item in result.encounters
+        ]
+    )
+
+    st.subheader("Surrounding environment assessment")
+    st.dataframe(
+        summary.sort_values("Maneuvered CPA (m)"),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    selected_id = st.selectbox(
+        "Inspect surrounding object",
+        options=[item.object_id for item in result.encounters],
+        key="sca_selected_object",
+    )
+    selected = next(
+        item for item in result.encounters
+        if item.object_id == selected_id
+    )
+
+    st.subheader(f"Orbital tracks: {selected_id}")
+    st.caption(
+        "The Earth-centred view shows propagated absolute positions. "
+        "The relative view magnifies the encounter geometry because small "
+        "maneuver-induced offsets can be difficult to distinguish at orbital scale."
+    )
+
+    earth_tab, relative_tab = st.tabs(
+        ["Earth-centred orbital tracks", "Relative encounter geometry"]
+    )
+
+    with earth_tab:
+        st.plotly_chart(
+            _earth_centred_figure(result, selected),
+            use_container_width=True,
+        )
+        st.caption(
+            "Earth is a reference sphere. Tracks are generated by the configured "
+            "two-body plus J2 numerical propagation; the displayed sphere is not "
+            "a detailed Earth texture or terrain model."
+        )
+
+    with relative_tab:
+        st.plotly_chart(
+            _relative_figure(selected, result.sample_times_s),
+            use_container_width=True,
+        )
+        st.caption(
+            "Relative coordinates are primary minus surrounding-object position. "
+            "The origin marks the surrounding object's position in this relative frame."
+        )
+
+    st.subheader("Separation over time")
+    st.plotly_chart(
+        _separation_figure(result, selected, screening_radius),
+        use_container_width=True,
+    )
+
+    change = (
+        selected.maneuvered_minimum_separation_m
+        - selected.baseline_minimum_separation_m
+    )
+    cpa_cols = st.columns(3)
+    cpa_cols[0].metric(
+        "Baseline minimum separation",
+        f"{selected.baseline_minimum_separation_m:,.2f} m",
+    )
+    cpa_cols[1].metric(
+        "Maneuvered minimum separation",
+        f"{selected.maneuvered_minimum_separation_m:,.2f} m",
+    )
+    cpa_cols[2].metric(
+        "Change in separation",
+        f"{change:+,.2f} m",
+        delta=f"{change:+,.2f} m",
+    )
+
+    st.caption(
+        f"Baseline CPA estimate at t={selected.baseline_closest_approach_s:.2f} s; "
+        f"maneuvered CPA estimate at t={selected.maneuvered_closest_approach_s:.2f} s. "
+        "CPA is estimated by linear interpolation between propagated output samples."
+    )
+
+    st.subheader("Assessment qualifications")
+    st.write(
+        f"Covariance available: {result.covariance_available} | "
+        f"Collision probability available: {result.collision_probability_available}"
+    )
+    for limitation in result.limitations:
+        st.write(f"- {limitation}")
+
+    st.caption(
+        "A geometric screening radius is a configurable distance threshold, "
+        "not a hard-body radius, probability threshold, or proof of collision. "
+        "A missing or incomplete catalogue cannot establish environmental safety. "
+        "Built-in scenarios are illustrative simulations, not operational data."
+    )
+

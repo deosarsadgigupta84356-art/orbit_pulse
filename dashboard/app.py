@@ -82,7 +82,7 @@ st.sidebar.markdown("### Data Source")
 selected_data_source = st.sidebar.radio(
     "Choose intelligence dataset:",
     ["Synthetic Demonstration", "Historical ESA Dataset"],
-    index=0,
+    index=1,
     key="orbit_pulse_data_source"
 )
 # Shared Navigation — Available for Both Datasets
@@ -100,6 +100,7 @@ screens = [
 if selected_data_source == "Historical ESA Dataset":
     screens.append("Multi-Sensor Fusion")
     screens.append("Maneuver Physics Sandbox")
+    screens.append("Secondary Conjunction Assessment")
 
 active_screen = st.sidebar.radio("Console View:", screens, index=0)
 

@@ -16,7 +16,6 @@ from dashboard.orbital_view import EARTH_TEXTURE, _earth_mesh_data
 from src.missionguard import (
     CandidatePath,
     assess_candidate_paths,
-    calculate_assessment_cost,
     calculate_ideal_propellant_mass,
     parse_mission_catalogue,
 )
@@ -36,14 +35,14 @@ def _circular_speed(radius_m):
     return float(np.sqrt(MU_EARTH_M3_S2 / radius_m))
 
 
-def _demo_catalogue():
+def _built_in_catalogue():
     """Deterministic hypothetical states, not operational ephemerides."""
     radius = 7_000_000.0
     speed = _circular_speed(radius)
 
     rows = [
         {
-            "object_id": "PRIMARY-DEMO",
+            "object_id": "PRIMARY-OBJECT",
             "role": "PRIMARY",
             "epoch_s": 0.0,
             "x_m": radius,
@@ -55,7 +54,7 @@ def _demo_catalogue():
             "frame": SUPPORTED_FRAME,
         },
         {
-            "object_id": "TARGET-DEMO",
+            "object_id": "TARGET-OBJECT",
             "role": "TARGET",
             "epoch_s": 0.0,
             "x_m": radius + 1800.0,
@@ -236,11 +235,11 @@ def _earth_figure(
         )
 
     if show_baseline:
-        add_track(baseline, "Primary ? baseline", "#9ca3af", 4, "dash")
+        add_track(baseline, "Primary → baseline", "#9ca3af", 4, "dash")
         if len(baseline):
             add_endpoint(baseline[-1], "Baseline final position", "#9ca3af", "circle")
 
-    add_track(maneuvered, f"Primary ? {assessment.name}", "#ef4444", 6)
+    add_track(maneuvered, f"Primary → {assessment.name}", "#ef4444", 6)
     if len(maneuvered):
         add_endpoint(
             maneuvered[-1],
@@ -251,7 +250,7 @@ def _earth_figure(
 
     if show_target and primary.encounters:
         target_track = np.asarray(primary.encounters[0].surrounding_positions_m, dtype=float) / 1000.0
-        add_track(target_track, f"Target ? {catalogue.target.object_id}", "#38bdf8", 5)
+        add_track(target_track, f"Target → {catalogue.target.object_id}", "#38bdf8", 5)
         if len(target_track):
             add_endpoint(
                 target_track[-1],
@@ -269,7 +268,7 @@ def _earth_figure(
                 continue
             add_track(
                 np.asarray(encounter.surrounding_positions_m, dtype=float) / 1000.0,
-                f"Surrounding ? {encounter.object_id}",
+                f"Surrounding → {encounter.object_id}",
                 "#a78bfa",
                 3,
             )
@@ -308,7 +307,7 @@ def _earth_figure(
                         z=[object_position[2], primary_position[2]],
                         mode="lines",
                         line={"color": color, "width": 5, "dash": "dot"},
-                        name=f"{label} connector ? {encounter.object_id}",
+                        name=f"{label} connector ↔ {encounter.object_id}",
                         hovertemplate=f"{label}<br>{encounter.object_id}<extra></extra>",
                     )
                 )
@@ -328,7 +327,7 @@ def _earth_figure(
                             distances[index] / 1000.0,
                             distances[index] / 1000.0,
                         ],
-                        name=f"{label} markers ? {encounter.object_id}",
+                        name=f"{label} markers · {encounter.object_id}",
                         showlegend=False,
                         hovertemplate=(
                             f"{label}<br>{encounter.object_id}<br>"
@@ -434,42 +433,14 @@ def _build_report(
     catalogue,
     assessments,
     comparison,
-    costs,
     assumptions,
     source_label,
     horizon_s,
     config,
-    roi_inputs,
 ):
-    report_rows = comparison.to_html(index=False, border=0, float_format=lambda x: f"{x:,.3f}")
-    cost_rows = []
-    all_costs_priced = True
-    for name, values in costs.items():
-        candidate_propellant = float(
-            comparison.loc[
-                comparison["Path"] == name, "Ideal propellant (kg)"
-            ].iloc[0]
-        )
-        unpriced = []
-        if candidate_propellant > 1e-12 and assumptions["Fuel price per kg"] <= 0:
-            unpriced.append("propellant")
-        if assumptions["Analyst hours"] > 0 and assumptions["Analyst hourly rate"] <= 0:
-            unpriced.append("analysis")
-        if assumptions["Operations hours"] > 0 and assumptions["Operations hourly rate"] <= 0:
-            unpriced.append("operations")
-
-        complete = not unpriced
-        all_costs_priced = all_costs_priced and complete
-        cost_rows.append(
-            "<tr>"
-            f"<td>{escape(name)}</td>"
-            f"<td>{values['fuel_cost']:,.2f}" + ("" if candidate_propellant <= 1e-12 or assumptions["Fuel price per kg"] > 0 else " (not priced)") + "</td>"
-            f"<td>{values['analysis_cost']:,.2f}" + ("" if assumptions["Analyst hours"] <= 0 or assumptions["Analyst hourly rate"] > 0 else " (not priced)") + "</td>"
-            f"<td>{values['operations_cost']:,.2f}" + ("" if assumptions["Operations hours"] <= 0 or assumptions["Operations hourly rate"] > 0 else " (not priced)") + "</td>"
-            f"<td>{f'{values["per_event_cost"]:,.2f}' if complete else 'Incomplete'}</td>"
-            f"<td>{f'{values["fleet_scenario_cost"]:,.2f}' if complete else 'Incomplete'}</td>"
-            "</tr>"
-        )
+    report_rows = comparison.to_html(
+        index=False, border=0, float_format=lambda x: f"{x:,.3f}"
+    )
 
     limitations = [
         "Input catalogue accuracy, provenance and completeness are not independently verified.",
@@ -480,27 +451,8 @@ def _build_report(
         "No covariance propagation, uncertainty bounds or collision probability (Pc) is calculated.",
         "A lack of screened encounters does not establish that the orbital environment is safe.",
         "Ideal propellant estimates exclude tankage, residuals, thrust losses, finite-burn effects and margins.",
-        "Cost values are user-entered scenario estimates, not measured market prices or validated savings.",
         "This prototype is not validated for operational collision-avoidance decisions. Human operators retain authority.",
     ]
-
-    if not all_costs_priced:
-        roi_note = (
-            "ROI and total cost are not established: one or more applicable cost "
-            "components have no user-supplied rate. Components marked not priced "
-            "must be configured before interpreting totals."
-        )
-    elif roi_inputs["loss_exposure"] > 0 and roi_inputs["avoided_probability"] > 0:
-        roi_note = (
-            f"Illustrative assumed avoided-loss exposure: "
-            f"{roi_inputs['loss_exposure']:,.2f}; "
-            f"assumed avoided-loss probability: "
-            f"{roi_inputs['avoided_probability']:.2%}. "
-            "This is a user-defined scenario, not an observed outcome; no observed "
-            "savings or validated ROI is implied."
-        )
-    else:
-        roi_note = "ROI is not established because no positive avoided-loss assumptions were supplied."
 
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>MissionGuard 360 Assessment</title>
@@ -516,12 +468,7 @@ small,.muted{{color:#9ca3af}} section{{margin:28px 0}}
 · Horizon: {horizon_s:,.0f} s · Primary: {escape(catalogue.primary.object_id)}
 · Target: {escape(catalogue.target.object_id)}</p>
 <section><h2>Candidate comparison</h2>{report_rows}</section>
-<section><h2>Cost model</h2>
-<p>Currency units are the units entered by the user; no currency conversion is implied.</p>
-<table><thead><tr><th>Path</th><th>Fuel</th><th>Analysis</th><th>Operations</th><th>Per event</th><th>Fleet scenario</th></tr></thead>
-<tbody>{''.join(cost_rows)}</tbody></table>
-<p>{escape(roi_note)}</p></section>
-<section><h2>Editable assumptions</h2>
+<section><h2>Editable physical assumptions</h2>
 <ul>{''.join(f'<li>{escape(str(k))}: {escape(str(v))}</li>' for k, v in assumptions.items())}</ul>
 <p>Screening radius: {config.screening_radius_m:g} m · Sample interval: {config.sample_interval_s:g} s
 · Maximum RK4 step: {config.max_integration_step_s:g} s
@@ -600,10 +547,10 @@ def render_missionguard_360():
         source_label = ""
 
         if source_mode == "Illustrative built-in scenario":
-            catalogue = _demo_catalogue()
+            catalogue = _built_in_catalogue()
             source_label = "Illustrative built-in scenario"
             st.caption(
-                "Illustrative hypothetical states for demonstrating the workflow. "
+                "Illustrative hypothetical states for the assessment workflow. "
                 "They are not real spacecraft ephemerides or historical ESA event states."
             )
         else:
@@ -724,61 +671,23 @@ def render_missionguard_360():
                 c_t = st.number_input("Δv transverse · C (m/s)", value=-0.05, step=0.01, format="%.3f", key="mg_c_t")
                 c_n = st.number_input("Δv normal · C (m/s)", value=0.0, step=0.01, format="%.3f", key="mg_c_n")
 
-            with st.expander("Optional cost and business-case assumptions", expanded=False):
-                st.caption(
-                    "Optional inputs for propellant, labour, fleet cost and illustrative ROI. "
-                    "The assessment can run with the existing default assumptions."
+            mass_col, isp_col = st.columns(2)
+            with mass_col:
+                initial_mass = st.number_input(
+                    "Initial spacecraft mass (kg)",
+                    min_value=1.0,
+                    value=500.0,
+                    step=10.0,
+                    key="mg_mass",
                 )
-                mass_col, isp_col, fuel_col = st.columns(3)
-                with mass_col:
-                    initial_mass = st.number_input(
-                        "Initial spacecraft mass (kg)",
-                        min_value=1.0,
-                        value=500.0,
-                        step=10.0,
-                        key="mg_mass",
-                    )
-                with isp_col:
-                    isp = st.number_input(
-                        "Specific impulse (s)",
-                        min_value=1.0,
-                        value=220.0,
-                        step=5.0,
-                        key="mg_isp",
-                    )
-                with fuel_col:
-                    fuel_price = st.number_input(
-                        "Fuel price per kg (entered currency units)",
-                        min_value=0.0,
-                        value=0.0,
-                        step=10.0,
-                        key="mg_fuel_price",
-                    )
-
-                cost_a, cost_b = st.columns(2)
-                with cost_a:
-                    analyst_hours = st.number_input("Analyst hours per event", min_value=0.0, value=4.0, step=0.5, key="mg_analyst_hours")
-                    analyst_rate = st.number_input("Analyst rate per hour", min_value=0.0, value=0.0, step=100.0, key="mg_analyst_rate")
-                    operations_hours = st.number_input("Operations hours per event", min_value=0.0, value=2.0, step=0.5, key="mg_ops_hours")
-                    operations_rate = st.number_input("Operations rate per hour", min_value=0.0, value=0.0, step=100.0, key="mg_ops_rate")
-                with cost_b:
-                    fleet_count = st.number_input("Fleet spacecraft count", min_value=1, max_value=100_000, value=1, step=1, key="mg_fleet")
-                    events_per_spacecraft = st.number_input("Events per spacecraft in scenario", min_value=1, max_value=100_000, value=1, step=1, key="mg_events")
-                    loss_exposure = st.number_input(
-                        "Assumed loss exposure per event (optional)",
-                        min_value=0.0,
-                        value=0.0,
-                        step=100_000.0,
-                        key="mg_loss_exposure",
-                    )
-                    avoided_probability = st.number_input(
-                        "Assumed avoided-loss probability (0–1)",
-                        min_value=0.0,
-                        max_value=1.0,
-                        value=0.0,
-                        step=0.01,
-                        key="mg_avoided_probability",
-                    )
+            with isp_col:
+                isp = st.number_input(
+                    "Specific impulse (s)",
+                    min_value=1.0,
+                    value=220.0,
+                    step=5.0,
+                    key="mg_isp",
+                )
 
             st.markdown(
                 '<div class="mg-section"><h3>05 · Assessment results</h3></div>',
@@ -817,44 +726,16 @@ def render_missionguard_360():
                         )
 
                     comparison = _candidate_rows(assessments, float(initial_mass), float(isp))
-                    costs = {}
-                    for item in assessments:
-                        propellant = calculate_ideal_propellant_mass(
-                            float(initial_mass), item.delta_v_m_s, float(isp)
-                        )
-                        costs[item.name] = calculate_assessment_cost(
-                            propellant_mass_kg=propellant,
-                            fuel_price_per_kg=float(fuel_price),
-                            analyst_hours=float(analyst_hours),
-                            analyst_rate_per_hour=float(analyst_rate),
-                            operations_hours=float(operations_hours),
-                            operations_rate_per_hour=float(operations_rate),
-                            fleet_count=int(fleet_count),
-                            events_per_spacecraft=int(events_per_spacecraft),
-                        )
-
                     st.session_state["mg_result_bundle"] = {
                         "catalogue": catalogue,
                         "assessments": assessments,
                         "comparison": comparison,
-                        "costs": costs,
                         "source_label": source_label,
                         "horizon": float(horizon),
                         "config": config,
                         "assumptions": {
                             "Initial mass (kg)": float(initial_mass),
                             "Specific impulse (s)": float(isp),
-                            "Fuel price per kg": float(fuel_price),
-                            "Analyst hours": float(analyst_hours),
-                            "Analyst hourly rate": float(analyst_rate),
-                            "Operations hours": float(operations_hours),
-                            "Operations hourly rate": float(operations_rate),
-                            "Fleet count": int(fleet_count),
-                            "Events per spacecraft": int(events_per_spacecraft),
-                        },
-                        "roi_inputs": {
-                            "loss_exposure": float(loss_exposure),
-                            "avoided_probability": float(avoided_probability),
                         },
                     }
                     st.session_state["mg_assessment_ready"] = True
@@ -866,7 +747,6 @@ def render_missionguard_360():
             if st.session_state.get("mg_assessment_ready") and bundle:
                 assessments = bundle["assessments"]
                 comparison = bundle["comparison"]
-                costs = bundle["costs"]
 
                 st.success("Assessment completed for the supplied scenario.")
                 st.caption(
@@ -875,7 +755,7 @@ def render_missionguard_360():
                 )
 
                 selected_path = st.selectbox(
-                    "Select path for cost breakdown",
+                    "Select candidate for assessment",
                     [item.name for item in assessments],
                     index=1,
                     key="mg_cost_path",
@@ -887,36 +767,63 @@ def render_missionguard_360():
                 primary_encounter = selected_assessment.primary_assessment.encounters[0]
                 secondary_result = selected_assessment.secondary_assessment
 
-                metric_cols = st.columns(4)
-                metric_cols[0].metric("Candidate Δv", f"{selected_assessment.delta_v_m_s:.3f} m/s")
+                baseline_cpa = primary_encounter.baseline_minimum_separation_m
+                candidate_cpa = primary_encounter.maneuvered_minimum_separation_m
+                screening_radius = bundle["config"].screening_radius_m
+                separation_score = min(10.0, max(0.0, 10.0 * candidate_cpa / screening_radius))
+                cpa_change = candidate_cpa - baseline_cpa
+
+                metric_cols = st.columns(3)
+                metric_cols[0].metric(
+                    "Primary threshold score",
+                    f"{separation_score:.1f}/10",
+                    help=(
+                        "10 means the sampled closest approach meets or exceeds "
+                        "the configured geometric screening radius. This is not "
+                        "a collision-probability or safety score."
+                    ),
+                )
                 metric_cols[1].metric(
-                    "Primary CPA",
-                    f"{primary_encounter.maneuvered_minimum_separation_m:,.1f} m",
-                )
-                metric_cols[2].metric(
                     "Primary CPA change",
-                    f"{primary_encounter.maneuvered_minimum_separation_m - primary_encounter.baseline_minimum_separation_m:+,.1f} m",
-                )
-                metric_cols[3].metric(
-                    "Secondary catalogue",
-                    secondary_result.status,
+                    f"{cpa_change:+,.1f} m",
+                    help="Positive means greater geometric separation; negative means less.",
                 )
 
-                st.markdown("**Candidate comparison**")
-                st.dataframe(
-                    comparison.style.format(
-                        {
-                            "Burn epoch (s)": "{:,.1f}",
-                            "Δv (m/s)": "{:.4f}",
-                            "Ideal propellant (kg)": "{:.5f}",
-                            "Baseline primary CPA (m)": "{:,.2f}",
-                            "Candidate primary CPA (m)": "{:,.2f}",
-                            "Primary CPA change (m)": "{:+,.2f}",
-                        }
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
+                if secondary_result.status == "INSUFFICIENT_DATA":
+                    secondary_headline = "Not assessed"
+                else:
+                    new_count = sum(
+                        item.classification == "NEW"
+                        for item in secondary_result.encounters
+                    )
+                    worsened_count = sum(
+                        item.classification == "WORSENED"
+                        for item in secondary_result.encounters
+                    )
+                    secondary_headline = str(new_count + worsened_count)
+
+                metric_cols[2].metric(
+                    "New / worsened secondary",
+                    secondary_headline,
+                    help="Count of newly screened or worsened surrounding-object encounters.",
                 )
+
+                with st.expander("Candidate comparison & scientific measurements", expanded=False):
+                    st.markdown("**Candidate comparison**")
+                    st.dataframe(
+                        comparison.style.format(
+                            {
+                                "Burn epoch (s)": "{:,.1f}",
+                                "Δv (m/s)": "{:.4f}",
+                                "Ideal propellant (kg)": "{:.5f}",
+                                "Baseline primary CPA (m)": "{:,.2f}",
+                                "Candidate primary CPA (m)": "{:,.2f}",
+                                "Primary CPA change (m)": "{:+,.2f}",
+                            }
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
                 st.markdown(
                     '<div class="mg-section"><h3>06 · 3D trajectory comparison</h3></div>',
@@ -973,243 +880,141 @@ def render_missionguard_360():
                     "other objects remain on their unmanoeuvred propagated trajectories."
                 )
 
-                st.markdown(
-                    '<div class="mg-section"><h3>07 · Safety assessment</h3></div>',
-                    unsafe_allow_html=True,
-                )
-                safety_left, safety_right = st.columns(2)
-                with safety_left:
-                    st.markdown("**Primary target encounter**")
-                    st.metric(
-                        "Baseline closest approach",
-                        f"{primary_encounter.baseline_minimum_separation_m:,.2f} m",
+                with st.expander("Safety assessment details", expanded=False):
+                    st.markdown(
+                        '<div class="mg-section"><h3>07 · Safety assessment</h3></div>',
+                        unsafe_allow_html=True,
                     )
-                    st.metric(
-                        "Candidate closest approach",
-                        f"{primary_encounter.maneuvered_minimum_separation_m:,.2f} m",
-                    )
-                    st.metric(
-                        "Candidate closest-approach epoch",
-                        f"{primary_encounter.maneuvered_closest_approach_s:,.1f} s",
-                    )
-                    st.caption(
-                        "This is geometric separation, not collision probability."
-                    )
-                with safety_right:
-                    st.markdown("**Secondary conjunction impact**")
-                    if secondary_result.status == "INSUFFICIENT_DATA":
-                        st.warning(
-                            "Insufficient data: no surrounding-object catalogue was supplied. "
-                            "No conclusion about secondary encounters can be drawn."
-                        )
-                    else:
+                    safety_left, safety_right = st.columns(2)
+                    with safety_left:
+                        st.markdown("**Primary target encounter**")
                         st.metric(
-                            "Surrounding objects assessed",
-                            secondary_result.catalogue_object_count,
+                            "Baseline closest approach",
+                            f"{primary_encounter.baseline_minimum_separation_m:,.2f} m",
                         )
-                        classification_labels = (
-                            "NEW", "WORSENED", "IMPROVED", "RESOLVED", "UNCHANGED"
+                        st.metric(
+                            "Candidate closest approach",
+                            f"{primary_encounter.maneuvered_minimum_separation_m:,.2f} m",
                         )
-                        classification_counts = {
-                            label: sum(
-                                encounter.classification == label
-                                for encounter in secondary_result.encounters
-                            )
-                            for label in classification_labels
-                        }
-                        classification_cols = st.columns(5)
-                        for label, column in zip(
-                            classification_labels, classification_cols
-                        ):
-                            column.metric(
-                                label.title(), classification_counts[label]
-                            )
-
-                        baseline_screened_count = sum(
-                            encounter.baseline_screened
-                            for encounter in secondary_result.encounters
-                        )
-                        candidate_screened_count = sum(
-                            encounter.maneuvered_screened
-                            for encounter in secondary_result.encounters
-                        )
-                        screening_cols = st.columns(2)
-                        screening_cols[0].metric(
-                            "Inside radius ? baseline",
-                            baseline_screened_count,
-                        )
-                        screening_cols[1].metric(
-                            "Inside radius ? candidate",
-                            candidate_screened_count,
+                        st.metric(
+                            "Candidate closest-approach epoch",
+                            f"{primary_encounter.maneuvered_closest_approach_s:,.1f} s",
                         )
                         st.caption(
-                            "Screening radius is a geometric threshold, not a "
-                            "collision-probability or safety guarantee."
+                            "This is geometric separation, not collision probability."
                         )
-
-                        secondary_rows = [
-                            {
-                                "Object": encounter.object_id,
-                                "Baseline CPA (m)": encounter.baseline_minimum_separation_m,
-                                "Candidate CPA (m)": encounter.maneuvered_minimum_separation_m,
-                                "Change (m)": (
-                                    encounter.maneuvered_minimum_separation_m
-                                    - encounter.baseline_minimum_separation_m
-                                ),
-                                "Classification": encounter.classification,
-                                "Inside radius": encounter.maneuvered_screened,
+                    with safety_right:
+                        st.markdown("**Secondary conjunction impact**")
+                        if secondary_result.status == "INSUFFICIENT_DATA":
+                            st.warning(
+                                "Insufficient data: no surrounding-object catalogue was supplied. "
+                                "No conclusion about secondary encounters can be drawn."
+                            )
+                        else:
+                            st.metric(
+                                "Surrounding objects assessed",
+                                secondary_result.catalogue_object_count,
+                            )
+                            classification_labels = (
+                                "NEW", "WORSENED", "IMPROVED", "RESOLVED", "UNCHANGED"
+                            )
+                            classification_counts = {
+                                label: sum(
+                                    encounter.classification == label
+                                    for encounter in secondary_result.encounters
+                                )
+                                for label in classification_labels
                             }
-                            for encounter in secondary_result.encounters
-                        ]
-                        st.dataframe(
-                            pd.DataFrame(secondary_rows).style.format(
+                            classification_cols = st.columns(5)
+                            for label, column in zip(
+                                classification_labels, classification_cols
+                            ):
+                                column.metric(
+                                    label.title(), classification_counts[label]
+                                )
+
+                            baseline_screened_count = sum(
+                                encounter.baseline_screened
+                                for encounter in secondary_result.encounters
+                            )
+                            candidate_screened_count = sum(
+                                encounter.maneuvered_screened
+                                for encounter in secondary_result.encounters
+                            )
+                            screening_cols = st.columns(2)
+                            screening_cols[0].metric(
+                                "Inside radius — baseline",
+                                baseline_screened_count,
+                            )
+                            screening_cols[1].metric(
+                                "Inside radius — candidate",
+                                candidate_screened_count,
+                            )
+                            st.caption(
+                                "Screening radius is a geometric threshold, not a "
+                                "collision-probability or safety guarantee."
+                            )
+
+                            secondary_rows = [
                                 {
-                                    "Baseline CPA (m)": "{:,.2f}",
-                                    "Candidate CPA (m)": "{:,.2f}",
-                                    "Change (m)": "{:+,.2f}",
+                                    "Object": encounter.object_id,
+                                    "Baseline CPA (m)": encounter.baseline_minimum_separation_m,
+                                    "Candidate CPA (m)": encounter.maneuvered_minimum_separation_m,
+                                    "Change (m)": (
+                                        encounter.maneuvered_minimum_separation_m
+                                        - encounter.baseline_minimum_separation_m
+                                    ),
+                                    "Classification": encounter.classification,
+                                    "Inside radius": encounter.maneuvered_screened,
                                 }
-                            ),
-                            use_container_width=True,
-                            hide_index=True,
-                        )
+                                for encounter in secondary_result.encounters
+                            ]
+                            st.dataframe(
+                                pd.DataFrame(secondary_rows).style.format(
+                                    {
+                                        "Baseline CPA (m)": "{:,.2f}",
+                                        "Candidate CPA (m)": "{:,.2f}",
+                                        "Change (m)": "{:+,.2f}",
+                                    }
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
 
                 st.markdown(
-                    '<div class="mg-section"><h3>08 · Cost and ROI</h3></div>',
+                    '<div class="mg-section"><h3>08 · Primary separation comparison</h3></div>',
                     unsafe_allow_html=True,
                 )
-                selected_cost = costs[selected_path]
-                selected_propellant = float(
-                    comparison.loc[
-                        comparison["Path"] == selected_path, "Ideal propellant (kg)"
-                    ].iloc[0]
+                cpa_chart = go.Figure()
+                cpa_chart.add_trace(
+                    go.Bar(
+                        name="Baseline",
+                        x=comparison["Path"],
+                        y=comparison["Baseline primary CPA (m)"],
+                    )
                 )
-                assumptions = bundle["assumptions"]
-                unpriced_components = []
-                if selected_propellant > 1e-12 and assumptions["Fuel price per kg"] <= 0:
-                    unpriced_components.append("propellant")
-                if assumptions["Analyst hours"] > 0 and assumptions["Analyst hourly rate"] <= 0:
-                    unpriced_components.append("analysis")
-                if assumptions["Operations hours"] > 0 and assumptions["Operations hourly rate"] <= 0:
-                    unpriced_components.append("operations")
-                cost_complete = not unpriced_components
-
-                cost_metric_cols = st.columns(3)
-                cost_metric_cols[0].metric(
-                    "Per-event estimate",
-                    f"{selected_cost['per_event_cost']:,.2f}" if cost_complete else "Not configured",
+                cpa_chart.add_trace(
+                    go.Bar(
+                        name="Candidate",
+                        x=comparison["Path"],
+                        y=comparison["Candidate primary CPA (m)"],
+                    )
                 )
-                cost_metric_cols[1].metric(
-                    "Fleet scenario estimate",
-                    f"{selected_cost['fleet_scenario_cost']:,.2f}" if cost_complete else "Not configured",
+                cpa_chart.update_layout(
+                    title="Primary geometric closest approach",
+                    barmode="group",
+                    height=340,
+                    margin=dict(l=5, r=5, t=45, b=5),
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    font=dict(color="#e5e7eb"),
+                    yaxis_title="Separation (m)",
                 )
-                cost_metric_cols[2].metric(
-                    "Ideal propellant",
-                    f"{selected_propellant:.5f} kg",
+                st.plotly_chart(
+                    cpa_chart,
+                    use_container_width=True,
+                    config={"displaylogo": False},
                 )
-
-                if not cost_complete:
-                    st.info(
-                        "Cost estimate pending. Enter positive rates for: "
-                        + ", ".join(unpriced_components)
-                        + ". A zero rate is treated as not priced, not as free."
-                    )
-
-                cost_chart_left, cost_chart_right = st.columns(2)
-                with cost_chart_left:
-                    if cost_complete:
-                        cost_pie = go.Figure(
-                            data=[
-                                go.Pie(
-                                    labels=["Propellant", "Analysis", "Operations"],
-                                    values=[
-                                        selected_cost["fuel_cost"],
-                                        selected_cost["analysis_cost"],
-                                        selected_cost["operations_cost"],
-                                    ],
-                                    hole=0.58,
-                                    textinfo="label+percent",
-                                )
-                            ]
-                        )
-                        cost_pie.update_layout(
-                            title="Estimated direct cost breakdown",
-                            height=340,
-                            margin=dict(l=5, r=5, t=45, b=5),
-                            paper_bgcolor="rgba(0,0,0,0)",
-                            font=dict(color="#e5e7eb"),
-                            showlegend=False,
-                        )
-                        st.plotly_chart(cost_pie, use_container_width=True, config={"displaylogo": False})
-                    else:
-                        st.caption("Cost breakdown is withheld until all applicable components are priced.")
-
-                with cost_chart_right:
-                    cpa_chart = go.Figure()
-                    cpa_chart.add_trace(
-                        go.Bar(
-                            name="Baseline",
-                            x=comparison["Path"],
-                            y=comparison["Baseline primary CPA (m)"],
-                        )
-                    )
-                    cpa_chart.add_trace(
-                        go.Bar(
-                            name="Candidate",
-                            x=comparison["Path"],
-                            y=comparison["Candidate primary CPA (m)"],
-                        )
-                    )
-                    cpa_chart.update_layout(
-                        title="Primary geometric closest approach",
-                        barmode="group",
-                        height=340,
-                        margin=dict(l=5, r=5, t=45, b=5),
-                        paper_bgcolor="rgba(0,0,0,0)",
-                        plot_bgcolor="rgba(0,0,0,0)",
-                        font=dict(color="#e5e7eb"),
-                        yaxis_title="Separation (m)",
-                    )
-                    st.plotly_chart(cpa_chart, use_container_width=True, config={"displaylogo": False})
-
-                roi_inputs = bundle["roi_inputs"]
-                if not cost_complete:
-                    st.caption(
-                        "ROI and break-even are withheld until all applicable cost components "
-                        "have user-supplied rates."
-                    )
-                elif roi_inputs["loss_exposure"] > 0 and roi_inputs["avoided_probability"] > 0:
-                    assumed_benefit = (
-                        roi_inputs["loss_exposure"] * roi_inputs["avoided_probability"]
-                    )
-                    net_scenario_value = assumed_benefit - selected_cost["per_event_cost"]
-                    roi_percent = (
-                        net_scenario_value / selected_cost["per_event_cost"] * 100.0
-                        if selected_cost["per_event_cost"] > 0
-                        else None
-                    )
-                    st.info(
-                        "Illustrative user-assumption scenario only; not a predicted outcome: "
-                        f"assumed avoided-loss value {assumed_benefit:,.2f}; "
-                        f"net scenario value {net_scenario_value:,.2f}; "
-                        + (
-                            f"scenario ROI {roi_percent:,.1f}%."
-                            if roi_percent is not None
-                            else "ROI percentage is undefined because the assessment cost is zero."
-                        )
-                    )
-                elif roi_inputs["loss_exposure"] > 0:
-                    break_even = (
-                        selected_cost["per_event_cost"] / roi_inputs["loss_exposure"]
-                    )
-                    st.caption(
-                        f"Break-even avoided-loss probability for this cost assumption: "
-                        f"{break_even:.2%}. This is a threshold calculation, not a predicted probability."
-                    )
-                else:
-                    st.caption(
-                        "ROI is not established. Supply explicit loss-exposure and avoided-loss "
-                        "assumptions to explore a hypothetical business case."
-                    )
 
                 st.markdown(
                     '<div class="mg-section"><h3>09 · How MissionGuard works</h3></div>',
@@ -1221,7 +1026,7 @@ def render_missionguard_360():
                     ("02", "Propagate", "RK4 with two-body gravity + J2"),
                     ("03", "Compare", "Baseline and candidate primary trajectories"),
                     ("04", "Screen", "Primary target and surrounding objects separately"),
-                    ("05", "Report", "Geometry, trade-offs, assumptions and cost estimates"),
+                    ("05", "Report", "Geometry, physical assumptions and safety limitations"),
                 ]
                 for column, (number, title, description) in zip(workflow, workflow_steps):
                     with column:
@@ -1242,18 +1047,16 @@ def render_missionguard_360():
                 )
                 st.caption(
                     "One consolidated HTML report contains the candidate comparison, "
-                    "safety results, cost assumptions and engineering limitations."
+                    "safety results, physical assumptions and engineering limitations."
                 )
                 report_html = _build_report(
                     bundle["catalogue"],
                     assessments,
                     comparison,
-                    costs,
                     bundle["assumptions"],
                     bundle["source_label"],
                     bundle["horizon"],
                     bundle["config"],
-                    bundle["roi_inputs"],
                 )
                 if st.button("Prepare assessment report", key="mg_prepare_report"):
                     st.session_state["mg_report_ready"] = True
@@ -1303,8 +1106,8 @@ def render_missionguard_360():
             live_relative_velocity = live_target_velocity - live_primary_velocity
 
             st.caption(
-                f"Selected candidate: {live_assessment.name} ? "
-                f"Source: {live_bundle['source_label']} ? "
+                f"Selected candidate: {live_assessment.name} · "
+                f"Source: {live_bundle['source_label']} · "
                 f"Frame: {live_catalogue.source_frame}"
             )
 
@@ -1347,10 +1150,10 @@ def render_missionguard_360():
                 [
                     ("Burn epoch", f"{live_assessment.burn_epoch_s:,.3f} s",
                      "Epoch at which the impulsive manoeuvre is applied."),
-                    ("Radial ?v", f"{live_rtn[0]:+.6f} m/s", "RTN radial component."),
-                    ("Along-track ?v", f"{live_rtn[1]:+.6f} m/s", "RTN along-track component."),
-                    ("Cross-track ?v", f"{live_rtn[2]:+.6f} m/s", "RTN cross-track component."),
-                    ("Total ?v", f"{live_assessment.delta_v_m_s:.6f} m/s",
+                    ("Radial Δv", f"{live_rtn[0]:+.6f} m/s", "RTN radial component."),
+                    ("Along-track Δv", f"{live_rtn[1]:+.6f} m/s", "RTN along-track component."),
+                    ("Cross-track Δv", f"{live_rtn[2]:+.6f} m/s", "RTN cross-track component."),
+                    ("Total Δv", f"{live_assessment.delta_v_m_s:.6f} m/s",
                      "Magnitude of the selected RTN impulse."),
                 ],
             )
@@ -1402,7 +1205,7 @@ def render_missionguard_360():
         st.markdown("### Data provenance and input contract")
         st.markdown(
             """
-            - Built-in scenario: deterministic hypothetical Cartesian states for demonstration.
+            - Built-in scenario: deterministic hypothetical Cartesian states for an illustrative assessment.
             - Uploaded scenario: user-supplied CSV; provenance and catalogue completeness are not independently verified.
             - Historical ESA CDM data is not converted into Cartesian initial states for this assessment.
             - Required roles: exactly one `PRIMARY`, exactly one `TARGET`, and zero or more `SURROUNDING`.

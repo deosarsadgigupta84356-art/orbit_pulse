@@ -7,6 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from dashboard.orbital_view import EARTH_TEXTURE, _earth_mesh_data
 from src.secondary_conjunction import (
     CartesianObjectState,
     SCAConfig,
@@ -238,7 +239,14 @@ def _closest_relative_vector(times, positions, target_time):
     return _interpolate_vector(times, positions, target_time)
 
 
-def _earth_centred_figure(result, selected):
+def _earth_centred_figure(
+    result,
+    show_baseline=True,
+    show_maneuvered=True,
+    show_surrounding=True,
+    show_cpa=True,
+):
+    """Render all assessed objects around the shared textured Earth."""
     times = np.asarray(result.sample_times_s, dtype=float)
     baseline_primary = np.asarray(
         result.baseline_primary_positions_m, dtype=float
@@ -246,112 +254,182 @@ def _earth_centred_figure(result, selected):
     maneuvered_primary = np.asarray(
         result.maneuvered_primary_positions_m, dtype=float
     ) / 1000.0
-    surrounding = np.asarray(
-        selected.surrounding_positions_m, dtype=float
-    ) / 1000.0
 
     figure = go.Figure()
-
-    latitude = np.linspace(-np.pi / 2, np.pi / 2, 24)
-    longitude = np.linspace(0, 2 * np.pi, 48)
-    lon, lat = np.meshgrid(longitude, latitude)
     earth_radius_km = EARTH_RADIUS_M / 1000.0
+
+    # Reuse the cached seven-array mesh from dashboard.orbital_view.
+    try:
+        mesh = _earth_mesh_data(str(EARTH_TEXTURE))
+        figure.add_trace(
+            go.Mesh3d(
+                x=np.asarray(mesh[0]) * earth_radius_km,
+                y=np.asarray(mesh[1]) * earth_radius_km,
+                z=np.asarray(mesh[2]) * earth_radius_km,
+                i=mesh[4],
+                j=mesh[5],
+                k=mesh[6],
+                vertexcolor=mesh[3],
+                name="NASA Blue Marble Earth",
+                hovertemplate="Earth texture reference<extra></extra>",
+                flatshading=False,
+                lighting=dict(
+                    ambient=0.65,
+                    diffuse=0.8,
+                    specular=0.35,
+                    roughness=0.75,
+                    fresnel=0.15,
+                ),
+                lightposition=dict(x=100, y=150, z=200),
+                showscale=False,
+            )
+        )
+    except (FileNotFoundError, OSError, ValueError):
+        latitude = np.linspace(-np.pi / 2, np.pi / 2, 24)
+        longitude = np.linspace(0, 2 * np.pi, 48)
+        lon, lat = np.meshgrid(longitude, latitude)
+        figure.add_trace(
+            go.Surface(
+                x=earth_radius_km * np.cos(lat) * np.cos(lon),
+                y=earth_radius_km * np.cos(lat) * np.sin(lon),
+                z=earth_radius_km * np.sin(lat),
+                colorscale=[[0, "#12365A"], [1, "#245B83"]],
+                opacity=0.48,
+                showscale=False,
+                name="Earth fallback",
+                hoverinfo="skip",
+            )
+        )
+
+    # Subtle atmospheric shell.
+    latitude = np.linspace(-np.pi / 2, np.pi / 2, 30)
+    longitude = np.linspace(0, 2 * np.pi, 56)
+    lon, lat = np.meshgrid(longitude, latitude)
+    atmosphere_radius = earth_radius_km * 1.035
 
     figure.add_trace(
         go.Surface(
-            x=earth_radius_km * np.cos(lat) * np.cos(lon),
-            y=earth_radius_km * np.cos(lat) * np.sin(lon),
-            z=earth_radius_km * np.sin(lat),
-            colorscale=[[0, "#12365A"], [1, "#245B83"]],
-            opacity=0.48,
+            x=atmosphere_radius * np.cos(lat) * np.cos(lon),
+            y=atmosphere_radius * np.cos(lat) * np.sin(lon),
+            z=atmosphere_radius * np.sin(lat),
+            surfacecolor=np.ones_like(lon),
+            colorscale=[[0, "#38BDF8"], [1, "#38BDF8"]],
+            opacity=0.10,
             showscale=False,
-            name="Earth reference sphere",
+            name="Atmospheric glow",
             hoverinfo="skip",
+            lighting=dict(
+                ambient=1,
+                diffuse=0,
+                specular=0.2,
+                roughness=1,
+            ),
         )
     )
 
-    figure.add_trace(
-        go.Scatter3d(
-            x=baseline_primary[:, 0],
-            y=baseline_primary[:, 1],
-            z=baseline_primary[:, 2],
-            mode="lines",
-            line={"width": 5, "color": "#38BDF8"},
-            name="Primary baseline",
+    if show_baseline:
+        figure.add_trace(
+            go.Scatter3d(
+                x=baseline_primary[:, 0],
+                y=baseline_primary[:, 1],
+                z=baseline_primary[:, 2],
+                mode="lines",
+                line={"width": 5, "color": "#38BDF8"},
+                name="Primary baseline",
+            )
         )
-    )
-    figure.add_trace(
-        go.Scatter3d(
-            x=maneuvered_primary[:, 0],
-            y=maneuvered_primary[:, 1],
-            z=maneuvered_primary[:, 2],
-            mode="lines",
-            line={"width": 5, "color": "#F59E0B", "dash": "dash"},
-            name="Primary after maneuver",
-        )
-    )
-    figure.add_trace(
-        go.Scatter3d(
-            x=surrounding[:, 0],
-            y=surrounding[:, 1],
-            z=surrounding[:, 2],
-            mode="lines",
-            line={"width": 4, "color": "#34D399"},
-            name=f"Surrounding object: {selected.object_id}",
-        )
-    )
 
-    baseline_cpa_time = selected.baseline_closest_approach_s
-    maneuvered_cpa_time = selected.maneuvered_closest_approach_s
+    if show_maneuvered:
+        figure.add_trace(
+            go.Scatter3d(
+                x=maneuvered_primary[:, 0],
+                y=maneuvered_primary[:, 1],
+                z=maneuvered_primary[:, 2],
+                mode="lines",
+                line={"width": 5, "color": "#F59E0B", "dash": "dash"},
+                name="Primary after maneuver",
+            )
+        )
 
-    baseline_primary_cpa = _interpolate_vector(
-        times, baseline_primary, baseline_cpa_time
-    )
-    maneuvered_primary_cpa = _interpolate_vector(
-        times, maneuvered_primary, maneuvered_cpa_time
-    )
-    baseline_surrounding_cpa = _interpolate_vector(
-        times, surrounding, baseline_cpa_time
-    )
-    maneuvered_surrounding_cpa = _interpolate_vector(
-        times, surrounding, maneuvered_cpa_time
-    )
+    baseline_primary_cpas = []
+    maneuvered_primary_cpas = []
+    surrounding_cpas = []
 
-    figure.add_trace(
-        go.Scatter3d(
-            x=[baseline_primary_cpa[0]],
-            y=[baseline_primary_cpa[1]],
-            z=[baseline_primary_cpa[2]],
-            mode="markers",
-            marker={"size": 7, "color": "#38BDF8", "symbol": "diamond"},
-            name="Baseline primary at CPA",
+    # Every assessed object is plotted, regardless of selected detail object.
+    for encounter in result.encounters:
+        surrounding = np.asarray(
+            encounter.surrounding_positions_m, dtype=float
+        ) / 1000.0
+
+        if show_surrounding:
+            figure.add_trace(
+                go.Scatter3d(
+                    x=surrounding[:, 0],
+                    y=surrounding[:, 1],
+                    z=surrounding[:, 2],
+                    mode="lines",
+                    line={"width": 3, "color": "#34D399"},
+                    name=f"Surrounding: {encounter.object_id}",
+                )
+            )
+
+        if show_cpa:
+            baseline_time = encounter.baseline_closest_approach_s
+            maneuvered_time = encounter.maneuvered_closest_approach_s
+
+            baseline_primary_cpas.append(
+                _interpolate_vector(times, baseline_primary, baseline_time)
+            )
+            maneuvered_primary_cpas.append(
+                _interpolate_vector(times, maneuvered_primary, maneuvered_time)
+            )
+            surrounding_cpas.append(
+                _interpolate_vector(times, surrounding, baseline_time)
+            )
+            surrounding_cpas.append(
+                _interpolate_vector(times, surrounding, maneuvered_time)
+            )
+
+    if show_cpa and baseline_primary_cpas:
+        baseline_points = np.asarray(baseline_primary_cpas)
+        maneuvered_points = np.asarray(maneuvered_primary_cpas)
+        surrounding_points = np.asarray(surrounding_cpas)
+
+        figure.add_trace(
+            go.Scatter3d(
+                x=baseline_points[:, 0],
+                y=baseline_points[:, 1],
+                z=baseline_points[:, 2],
+                mode="markers",
+                marker={"size": 7, "color": "#38BDF8", "symbol": "diamond"},
+                name="Baseline primary at CPA",
+            )
         )
-    )
-    figure.add_trace(
-        go.Scatter3d(
-            x=[maneuvered_primary_cpa[0]],
-            y=[maneuvered_primary_cpa[1]],
-            z=[maneuvered_primary_cpa[2]],
-            mode="markers",
-            marker={"size": 7, "color": "#F59E0B", "symbol": "diamond"},
-            name="Maneuvered primary at CPA",
+        figure.add_trace(
+            go.Scatter3d(
+                x=maneuvered_points[:, 0],
+                y=maneuvered_points[:, 1],
+                z=maneuvered_points[:, 2],
+                mode="markers",
+                marker={"size": 7, "color": "#F59E0B", "symbol": "diamond"},
+                name="Maneuvered primary at CPA",
+            )
         )
-    )
-    figure.add_trace(
-        go.Scatter3d(
-            x=[baseline_surrounding_cpa[0], maneuvered_surrounding_cpa[0]],
-            y=[baseline_surrounding_cpa[1], maneuvered_surrounding_cpa[1]],
-            z=[baseline_surrounding_cpa[2], maneuvered_surrounding_cpa[2]],
-            mode="markers",
-            marker={"size": 5, "color": "#34D399"},
-            name="Surrounding object at CPA epochs",
+        figure.add_trace(
+            go.Scatter3d(
+                x=surrounding_points[:, 0],
+                y=surrounding_points[:, 1],
+                z=surrounding_points[:, 2],
+                mode="markers",
+                marker={"size": 5, "color": "#34D399"},
+                name="Surrounding objects at CPA",
+            )
         )
-    )
 
     figure.update_layout(
-        height=620,
+        height=680,
         margin={"l": 0, "r": 0, "t": 35, "b": 0},
-        legend={"orientation": "h", "y": -0.08},
+        legend={"orientation": "h", "y": -0.12},
         scene={
             "xaxis_title": "ECI X (km)",
             "yaxis_title": "ECI Y (km)",
@@ -768,19 +846,48 @@ def render_secondary_conjunction_assessment():
         "maneuver-induced offsets can be difficult to distinguish at orbital scale."
     )
 
+    st.markdown("#### Orbital scene visibility")
+    visibility_cols = st.columns(4)
+    with visibility_cols[0]:
+        show_baseline = st.checkbox(
+            "Primary baseline path", value=True, key="sca_show_baseline"
+        )
+    with visibility_cols[1]:
+        show_maneuvered = st.checkbox(
+            "Maneuvered primary path", value=True, key="sca_show_maneuvered"
+        )
+    with visibility_cols[2]:
+        show_surrounding = st.checkbox(
+            "Surrounding object paths", value=True, key="sca_show_surrounding"
+        )
+    with visibility_cols[3]:
+        show_cpa = st.checkbox(
+            "CPA markers", value=True, key="sca_show_cpa"
+        )
+    st.caption(
+        "These controls change the display only. All catalogue objects "
+        "remain included in the SCA assessment."
+    )
+
     earth_tab, relative_tab = st.tabs(
         ["Earth-centred orbital tracks", "Relative encounter geometry"]
     )
 
     with earth_tab:
         st.plotly_chart(
-            _earth_centred_figure(result, selected),
+            _earth_centred_figure(
+                result,
+                show_baseline=show_baseline,
+                show_maneuvered=show_maneuvered,
+                show_surrounding=show_surrounding,
+                show_cpa=show_cpa,
+            ),
             use_container_width=True,
         )
         st.caption(
-            "Earth is a reference sphere. Tracks are generated by the configured "
-            "two-body plus J2 numerical propagation; the displayed sphere is not "
-            "a detailed Earth texture or terrain model."
+            "The textured Earth is a visual reference. Orbital tracks are "
+            "generated by the configured two-body plus J2 propagation; the "
+            "texture does not represent terrain or object-state observations."
         )
 
     with relative_tab:
